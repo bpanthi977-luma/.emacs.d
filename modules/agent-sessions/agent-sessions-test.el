@@ -1611,5 +1611,23 @@ The colors are what a live ghostel rendered for `ESC[2m' on this theme."
     (bp/agent-orchestration--mark-worker buf "coord" (list) "Write tests")
     (should (equal (buffer-name buf) "project_3 - Write tests"))))
 
+(ert-deftest bp/agent-orchestration-trust-pi-adds-only-missing-entries ()
+  "A spawn pre-trusts its directory for pi, and leaves the user's own decisions alone."
+  (let* ((file (make-temp-file "pi-trust" nil ".json"
+                               "{\"/kept/yes\": true, \"/kept/no\": false}"))
+         (bp/agent-orchestration-pi-trust-file file))
+    (unwind-protect
+        (progn
+          (should (equal (bp/agent-orchestration--trust-pi "/new/dir")
+                         "pre-trusted /new/dir for pi"))
+          (should-not (bp/agent-orchestration--trust-pi "/new/dir"))
+          (should-not (bp/agent-orchestration--trust-pi "/kept/no"))
+          (let ((decisions (bp/agent-sessions--read-json file)))
+            (should (eq (gethash "/new/dir" decisions) t))
+            (should (eq (gethash "/kept/yes" decisions) t))
+            (should (eq (gethash "/kept/no" decisions) :false))))
+      (delete-file file)
+      (when (file-exists-p (concat file ".bak")) (delete-file (concat file ".bak"))))))
+
 (provide 'agent-sessions-test)
 ;;; agent-sessions-test.el ends here

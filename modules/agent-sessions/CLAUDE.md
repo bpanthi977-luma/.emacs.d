@@ -621,7 +621,8 @@ that actually exists.
 
 **Pre-trusting the spawn directory is a deliberate widening, not a convenience.**
 Both agent CLIs gate a directory they have never run in behind an interactive
-trust prompt, and a worker stopped there never reads its brief — so for the case
+trust prompt (pi too, wherever the directory has project resources such as a
+repository's `.agents/skills`), and a worker stopped there never reads its brief — so for the case
 this feature exists for, spawning into a just-allocated worktree, every spawn
 would be a wait for a report that cannot come. `spawn` therefore registers the
 directory with the agent first, additively and idempotently, leaving an existing

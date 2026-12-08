@@ -146,7 +146,7 @@ repo: ~/dev/project/
 ## 2. Write the brief, then spawn
 
 ```bash
-emacs-agent spawn --type claude|codex --worktree DIR --task TEXT \
+emacs-agent spawn --type claude|codex|pi --worktree DIR --task TEXT \
   [--title SHORT] [--model NAME]
 # --task-file FILE reads the brief from a file, which is easier for long ones
 ```

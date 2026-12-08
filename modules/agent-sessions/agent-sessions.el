@@ -6687,9 +6687,11 @@ ADDRESS is where the worker reports, when that is not COORDINATOR-ID."
 
 (defcustom bp/agent-orchestration-trust-new-worktrees t
   "When non-nil, register a spawn's directory as trusted with the agent first.
-Both agent CLIs stop at an interactive trust prompt the first time they run in
+Claude and Codex stop at an interactive trust prompt the first time they run in
 a directory they have not seen (\"Do you trust the contents of this
-directory?\"), and a worker stopped there never reads its brief — so an
+directory?\"); pi does the same in any directory with project resources, which
+includes every worktree of a repository with `.agents/skills'.  A worker
+stopped there never reads its brief — so an
 orchestrator spawning into a worktree it just created would sit waiting for a
 report that cannot come.  Registering the directory up front is what makes an
 unattended spawn possible.
@@ -6708,6 +6710,11 @@ says which worker is waiting on you."
 (defcustom bp/agent-orchestration-codex-config-file
   (expand-file-name "~/.codex/config.toml")
   "Codex's config, where per-directory trust is recorded."
+  :type 'file)
+
+(defcustom bp/agent-orchestration-pi-trust-file
+  (expand-file-name "~/.pi/agent/trust.json")
+  "Pi's saved project-trust decisions: canonical directory paths to booleans."
   :type 'file)
 
 (defun bp/agent-orchestration--trust-claude (dir)
@@ -6752,6 +6759,20 @@ user's own decision about this directory."
         (write-region (point-min) (point-max) file nil 'quiet))
       (format "pre-trusted %s for codex" (abbreviate-file-name dir)))))
 
+(defun bp/agent-orchestration--trust-pi (dir)
+  "Record DIR as trusted in pi's trust file; nil when it already had an entry.
+The file is a flat object of canonical paths to booleans, read and written
+through this package's JSON helpers so other entries round-trip and a `.bak'
+is left.  An existing entry is left alone even when it is false — that is the
+user's own decision about this directory, as for Codex.  Pi applies the
+closest saved decision, so an entry for DIR itself is all a spawn needs."
+  (let* ((file bp/agent-orchestration-pi-trust-file)
+         (decisions (bp/agent-sessions--read-json file)))
+    (unless (gethash dir decisions)
+      (puthash dir t decisions)
+      (bp/agent-sessions--write-json file decisions)
+      (format "pre-trusted %s for pi" (abbreviate-file-name dir)))))
+
 (defun bp/agent-orchestration--ensure-trusted (agent dir)
   "Make AGENT trust DIR before it is launched there.  Returns a note or nil.
 The path is canonicalised because that is what the agent's own process will
@@ -6764,6 +6785,7 @@ rather than raised: a spawn that works and warns beats a spawn that fails."
           (pcase agent
             ('claude (bp/agent-orchestration--trust-claude path))
             ('codex (bp/agent-orchestration--trust-codex path))
+            ('pi (bp/agent-orchestration--trust-pi path))
             ;; A type the user added themselves: we have no idea where it keeps
             ;; trust, so say nothing rather than guess.
             (_ nil))

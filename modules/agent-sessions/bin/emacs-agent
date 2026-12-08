@@ -1,7 +1,7 @@
 #!/bin/sh
 # Talk to other agents through the Emacs agent-sessions dashboard.
 #
-#   emacs-agent spawn --type claude|codex --worktree DIR --task TEXT [--title T] [--model M]
+#   emacs-agent spawn --type claude|codex|pi --worktree DIR --task TEXT [--title T] [--model M]
 #                     [--from MAILBOX]
 #   emacs-agent send --to ADDRESS [--from DIR] [--type TYPE] --subject S [--body B | <stdin]
 #   emacs-agent send-and-wait --to ADDRESS --subject S [--body B | <stdin] [--type TYPE]
@@ -224,7 +224,7 @@ case "$verb" in
 
   spawn)
     need_session
-    [ -n "$type_" ] || die "spawn needs --type (claude, codex, ...)"
+    [ -n "$type_" ] || die "spawn needs --type (claude, codex, pi, ...)"
     [ -n "$worktree" ] || die "spawn needs --worktree DIR (see 'emacs-agent worktrees')"
     [ -n "$task" ] || die "spawn needs --task TEXT or --task-file FILE"
     if [ -n "$from" ]; then
