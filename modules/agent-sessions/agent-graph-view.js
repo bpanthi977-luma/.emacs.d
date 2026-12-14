@@ -280,7 +280,8 @@ function show(data) {
   if(data.range.at!==null)document.getElementById("timestamp").textContent=`Replay at ${data.range.at}`;
 }
 async function loadEvents() {
-  const data=await fetchJson("/graph/events?limit=10000");allEvents=data.events;
+  // The newest window: a journal longer than 10000 events must still reach now.
+  const data=await fetchJson("/graph/events?limit=10000&tail=1");allEvents=data.events;
   timeline.disabled=!allEvents.length;timeline.max=String(Math.max(0,allEvents.length-1));
   if(at===null)timeline.value=String(Math.max(0,allEvents.length-1));
 }

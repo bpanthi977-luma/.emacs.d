@@ -577,7 +577,7 @@ export class GraphStore extends EventEmitter {
       schema_version:row.schema_version,kind:row.kind,occurred_at:row.occurred_at,
       recorded_at:row.recorded_at,payload:JSON.parse(row.payload_json)};
   }
-  rows({at,start,end,kind,agent,root,limit=1000,before=null}={}) {
+  rows({at,start,end,kind,agent,root,limit=1000,before=null,tail=false}={}) {
     const clauses=[],params=[];
     if(at) {const time=validTime(at);if(!time)throw new Error("Invalid at timestamp");clauses.push("occurred_at<=?");params.push(time);}
     if(start) {clauses.push("occurred_at>=?");params.push(validTime(start));params[params.length-1] ||= start;}
@@ -587,8 +587,13 @@ export class GraphStore extends EventEmitter {
     if(root) {clauses.push("agent_instance_id IN (SELECT agent_instance_id FROM agent_instances WHERE root_trace_id=?)");params.push(root);}
     if(before) {clauses.push("sequence<?");params.push(before);}
     clauses.push("1=1");
+    const bound=Math.min(Math.max(Number(limit)||1000,1),10000000);
+    // tail: the newest `limit' matches, still returned oldest first.  A
+    // timeline needs the recent end of a journal longer than its window.
+    if(tail) return this.db.prepare(`SELECT * FROM graph_events WHERE ${clauses.join(" AND ")}
+      ORDER BY occurred_at DESC,sequence DESC LIMIT ?`).all(...params,bound).reverse();
     return this.db.prepare(`SELECT * FROM graph_events WHERE ${clauses.join(" AND ")}
-      ORDER BY occurred_at,sequence LIMIT ?`).all(...params,Math.min(Math.max(Number(limit)||1000,1),10000000));
+      ORDER BY occurred_at,sequence LIMIT ?`).all(...params,bound);
   }
   query(options={}) {
     if(options.at && !validTime(options.at)) throw new Error(`Invalid at: ${options.at}`);

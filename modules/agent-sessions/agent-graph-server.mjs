@@ -170,7 +170,8 @@ export class GraphServer {
       const q=this.query(request),at=q.get("at"),start=q.get("start"),end=q.get("end");
       if(at&&!validTime(at) || start&&!validTime(start) || end&&!validTime(end)) return this.respond(response,400,{error:"invalid time"});
       return this.respond(response,200,{events:this.store.rows({at,start,end,kind:q.get("kind"),
-        agent:q.get("agent"),before:q.get("before")?Number(q.get("before")):null,limit:q.get("limit")||1000})
+        agent:q.get("agent"),before:q.get("before")?Number(q.get("before")):null,limit:q.get("limit")||1000,
+        tail:q.get("tail")==="1"})
         .map(row=>this.store.publicEvent(row))});
     }
     if(pathname==="/graph/instances" || pathname==="/graph/edges") {
