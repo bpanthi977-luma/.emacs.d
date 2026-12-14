@@ -21,6 +21,11 @@ code says *what* it does; this file records *why*, so the intent survives edits.
   `bp/agent-orchestration-install-skill` alongside orca.
 - `orchestration/` — notes on how *Orca* (the app) does the same thing; read
   before redesigning this, not as a description of what is here.
+- `agent-graph*` — the agent graph (see "Agent graph"): `agent-graph-pi.ts`
+  is the Pi producer, `agent-graph.mjs` the store and replay,
+  `agent-graph-server.mjs` the loopback collector, `agent-graph-view.*` the
+  page, and `agent-graph.el` the collector lifecycle plus Emacs's own
+  control-plane journal.
 - Wiring/config is in `../agent-session-config.el`.
 
 ## Live Emacs safety
@@ -1050,6 +1055,87 @@ which are the whole point of these commands existing:
 
 Setup does **not** auto-run install — it writes user config files, so it stays
 an explicit `M-x`. Point users there rather than editing the JSON by hand.
+
+## Agent graph — who started whom, and what they said
+
+A passive, local picture of agents as a network: nodes are agent
+invocations, edges are spawns, mail and supervision waits. It answers "what
+did this coordinator start, and is it still running" across Pi, Claude and
+Codex, now and at any past moment. Nothing in it steers an agent.
+
+**Usage.** `M-x bp/agent-graph-install` copies the Pi producer into
+`~/.pi/agent/extensions/` and starts the collector; `bp/agent-graph-start` /
+`-stop` start and stop only the collector process this Emacs owns.
+`M-x bp/agent-graph-view` opens the graph in the browser. It opens
+`/graph?token=…` once: the server answers with the page and an `HttpOnly`,
+`SameSite=Strict` session cookie scoped to `/graph`, and the page replaces
+its own URL with bare `/graph`. Opening bare `/graph` in a browser that was
+never signed in gives a 401 that says to use the command. The token never
+appears in the HTML or JS the server returns, so a copied page or a
+screenshot cannot leak it. A restarted collector reuses the previous token
+if the transport file is still private, so open tabs stay signed in.
+
+**Every observer writes only its own journal; the collector only reads.**
+Each agent appends to `~/.pi/agent/graph-outbox/<instance-id>/events.jsonl`
+with its own contiguous `source_seq`, and nothing else ever writes that file.
+The collector (`agent-graph-server.mjs`, loopback port 38765) ingests these
+into `graph_events` in `agent-sessions.db`, acknowledges only a contiguous
+durable prefix (so a torn tail is re-read, never skipped), and quarantines an
+event that reuses a seq with different content instead of overwriting it.
+Nodes and edges are a projection replayed from events
+(`agent-graph.mjs`), which is what makes `?at=` history free: the past is the
+same replay stopped earlier.
+
+**Emacs observes from its own journal, never from an agent's.** What only
+Emacs sees, such as an Orca launch, a terminal closing, mail moving or a
+Claude worker's first hook, goes to `emacs-control-<pid>-<start>`, written
+with fsync from elisp by this Emacs alone. Each event names the agent it is
+about in `subject_instance_id`, and replay applies it to that agent. The
+control writer is never a node. Writing into the agent's own journal
+instead would give one file two writers and collide on `source_seq`.
+
+**A parent is a fact only with evidence.** `emacs-agent spawn` passes the
+caller's `AGENT_GRAPH_INSTANCE_ID` as the parent, and Emacs accepts it only
+if a start record proves that instance runs in the calling terminal, either in
+its own journal or in this Emacs's control journal. With no such proof, which
+covers a caller with no producer and Codex's shared daemon whose environment
+belongs to another terminal, the child is a root. It gets at most a
+`child_inferred` edge, resolved from the calling terminal at replay time and
+labelled as inference. Ancestry is never guessed from process trees, and old
+history without lineage is left without it.
+
+**Endings are what was observed, never assumed.** `invocation_ended` comes
+from the agent's own shutdown, a Claude `SessionEnd` hook or a terminal kill
+that found the shell still alive. A process that vanished unobserved gets
+`invocation_unknown`. Neither one ever becomes a successful completion. The
+first end recorded wins. ghostel detaches the terminal's process before
+cleanup runs, so the worker's process is remembered on its buffer at
+registration.
+
+**Journals hold identifiers, not content.** No prompt, brief, command,
+argument, tool output or mail body is recorded. Only bounded ids, labels,
+status, counts and a 160-character mail subject are. Tool-call events are off
+by default: `AGENT_GRAPH_TOOL_TRACE=1` in an agent's environment is the
+debug opt-in, and even then it records only tool names and call ids. The
+view builds every string as DOM text, never `innerHTML`.
+
+**Pi loads each extension with its own module instance.** Pi's loader uses
+jiti with `moduleCache: false`, so the subagent extension importing
+`../agent-graph-pi.ts` got a fresh copy whose active journal was always
+null. Spawns were then silently not recorded. The invocation state therefore
+lives on `globalThis` under `Symbol.for("bp.agent-graph-pi.invocation")`,
+and `agent-graph-pi-test.js` loads the producer twice through Pi's own jiti
+to keep it that way. A Pi process started before an install keeps the old
+producer until it restarts.
+
+**Tests never touch the real outbox.** Mail, spawn and terminal code paths
+append control events, so every agent-sessions suite binds
+`bp/agent-graph-outbox-root` to a temp directory. Before that, batch runs
+wrote fixture mail and spawns into the live graph. The Node suites run
+against temp stores, and `agent-graph-view-test.mjs` drives an isolated
+headless Chrome profile and stops only the PID it spawned.
+`agent-graph-subagent-test.js` is run with
+`node -e 'require("./agent-graph-subagent-test.js")'`, not `node --test`.
 
 ## Editing
 
