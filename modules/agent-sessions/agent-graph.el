@@ -403,5 +403,449 @@ anything.  Return the collector child process."
     (when (called-interactively-p 'interactive)
       (message "Agent graph Pi extension installed; collector starting"))))
 
+;;;; Emacs control-plane journal
+
+;; Emacs observes launches, terminals and mail that no agent can report about
+;; itself, but it must never write into an agent's journal: that journal has
+;; exactly one writer, the agent's own producer, and a second writer would
+;; reuse its `source_seq' (a conflict the collector quarantines, hiding both).
+;; Emacs therefore owns one journal of its own per running Emacs process.  Its
+;; events name the agent they are *about* in `subject_instance_id'; replay
+;; applies them to that agent while keeping `emacs-control' as provenance.
+;; Every append happens on Emacs's single thread, which is the sequencer.
+
+(defconst bp/agent-graph--control-prefix "emacs-control-"
+  "Instance id prefix reserved for Emacs control-plane journals.")
+
+(defvar bp/agent-graph--control-id nil
+  "This Emacs process's control journal id, computed once.")
+
+(defvar bp/agent-graph--control-sequences (make-hash-table :test 'equal)
+  "Last `source_seq' appended per control journal file.")
+
+(defconst bp/agent-graph--id-regexp "\\`[A-Za-z0-9][A-Za-z0-9_.-]\\{0,127\\}\\'")
+
+(defun bp/agent-graph--control-id ()
+  "Return this Emacs's control journal id: pid plus process start time.
+The start time keeps a reused pid from appending to a dead Emacs's journal."
+  (or bp/agent-graph--control-id
+      (setq bp/agent-graph--control-id
+            (let ((start (alist-get 'start (process-attributes (emacs-pid)))))
+              (format "%s%d-%s" bp/agent-graph--control-prefix (emacs-pid)
+                      (if start (format-time-string "%s" start) "0"))))))
+
+(defun bp/agent-graph--uuid ()
+  "Return a random RFC 4122 version 4 UUID string."
+  (let ((h (secure-hash 'sha256 (format "%S %S %S %S" (random) (random)
+                                        (float-time) (emacs-pid)))))
+    (format "%s-%s-4%s-%s%s-%s" (substring h 0 8) (substring h 8 12)
+            (substring h 13 16) (nth (random 4) '("8" "9" "a" "b"))
+            (substring h 17 20) (substring h 20 32))))
+
+(defun bp/agent-graph--bounded (value &optional limit)
+  "Return VALUE as a string of at most LIMIT (200) characters, or nil."
+  (when (and value (not (and (stringp value) (string-empty-p value))))
+    (let ((string (if (stringp value) value (format "%s" value))))
+      (substring string 0 (min (length string) (or limit 200))))))
+
+(defun bp/agent-graph--journal-max-sequence (file)
+  "Return the highest `source_seq' in FILE, or 0."
+  (if (not (file-exists-p file))
+      0
+    (with-temp-buffer
+      (insert-file-contents file)
+      (let ((highest 0))
+        (while (re-search-forward "\"source_seq\":\\([0-9]+\\)" nil t)
+          (setq highest (max highest (string-to-number (match-string 1)))))
+        highest))))
+
+(defun bp/agent-graph--compact (alist)
+  "Drop ALIST entries whose value is nil; `json-serialize' reads nil as {}."
+  (seq-filter #'cdr alist))
+
+(defun bp/agent-graph--control-record (kind payload)
+  "Durably append KIND with PAYLOAD (an alist) to the control journal.
+Return the event alist, or nil after recording a diagnostic.  Telemetry
+failure never fails the operation being observed."
+  (condition-case failure
+      (let* ((id (bp/agent-graph--control-id))
+             (directory (expand-file-name id bp/agent-graph-outbox-root))
+             (file (expand-file-name "events.jsonl" directory))
+             (sequence (1+ (or (gethash file bp/agent-graph--control-sequences)
+                               (bp/agent-graph--journal-max-sequence file))))
+             (event `((schema_version . 1)
+                      (event_id . ,(bp/agent-graph--uuid))
+                      (agent_instance_id . ,id)
+                      (source_seq . ,sequence)
+                      (occurred_at . ,(format-time-string "%FT%T.%3NZ" nil t))
+                      (kind . ,kind)
+                      (payload . ,(bp/agent-graph--compact
+                                   (cons '(source . "emacs-control") payload))))))
+        ;; Private from creation: the directory and journal are the owner's.
+        (with-file-modes #o700 (make-directory directory t))
+        (set-file-modes directory #o700)
+        (with-temp-buffer
+          (insert (json-serialize event) "\n")
+          (let ((write-region-inhibit-fsync nil)
+                (create-lockfiles nil)
+                (coding-system-for-write 'utf-8-unix))
+            (with-file-modes #o600
+              (write-region nil nil file t 'silent))))
+        (puthash file sequence bp/agent-graph--control-sequences)
+        event)
+    (error
+     (bp/agent-graph--diagnose "Control journal %s append failed: %s\n"
+                               kind (error-message-string failure))
+     nil)))
+
+(defun bp/agent-graph--find-start (file instance-id subject)
+  "Return the payload of INSTANCE-ID's start record in journal FILE, or nil.
+SUBJECT non-nil matches a control-plane record about INSTANCE-ID; otherwise
+only the agent's own record counts."
+  (when (file-readable-p file)
+    (with-temp-buffer
+      (insert-file-contents file)
+      (catch 'found
+        (while (re-search-forward "\"kind\":\"agent_\\(?:started\\|resumed\\)\"" nil t)
+          (let* ((event (ignore-errors
+                          (json-parse-string
+                           (buffer-substring-no-properties
+                            (line-beginning-position) (line-end-position))
+                           :object-type 'alist)))
+                 (payload (alist-get 'payload event)))
+            (when (if subject
+                      (equal (alist-get 'subject_instance_id payload) instance-id)
+                    (equal (alist-get 'agent_instance_id event) instance-id))
+              (throw 'found payload))))
+        nil))))
+
+(defun bp/agent-graph--parent-start (parent-id)
+  "Return the start record payload proving PARENT-ID exists, or nil.
+Evidence is the agent's own journal (Pi) or this Emacs's observation of its
+first hook (Claude, Codex).  The caller's claim alone is not evidence, and
+nothing is inferred when the record is missing."
+  (when (and (stringp parent-id)
+             (string-match-p bp/agent-graph--id-regexp parent-id)
+             (not (string-prefix-p bp/agent-graph--control-prefix parent-id)))
+    (or (bp/agent-graph--find-start
+         (expand-file-name "events.jsonl"
+                           (expand-file-name parent-id bp/agent-graph-outbox-root))
+         parent-id nil)
+        (bp/agent-graph--find-start
+         (expand-file-name "events.jsonl"
+                           (expand-file-name (bp/agent-graph--control-id)
+                                             bp/agent-graph-outbox-root))
+         parent-id t))))
+
+;;;; Worker and mail observations
+
+(defvar bp/agent-sessions--extra-terminal-env)
+(defvar bp/agent-session-id)
+
+(defun bp/agent-graph--prepare-worker
+    (terminal-id agent-type worktree title &optional graph-parent)
+  "Journal an Orca worker's identity before its terminal exists.
+GRAPH-PARENT is the spawning agent's own AGENT_GRAPH_INSTANCE_ID, when the
+caller has one.  It is the only source of a causal parent: it must name an
+agent with a start record in its own journal (or, for Claude and Codex, in
+this Emacs's observation of its first hook) whose terminal is TERMINAL-ID.
+Otherwise preparation is refused (nil, with a diagnostic) and the worker
+starts with no graph identity, never with a substitute parent.  Without
+GRAPH-PARENT the worker is its own root, and the coordinator TERMINAL-ID is
+kept only as a reference that replay may show as inferred ancestry."
+  (condition-case failure
+      (let* ((explicit (and (stringp graph-parent)
+                            (not (string-empty-p graph-parent))
+                            graph-parent))
+             (start (and explicit (bp/agent-graph--parent-start explicit)))
+             (parent-terminal (alist-get 'terminal_id start))
+             (parent-root (and start (or (alist-get 'root_trace_id start) explicit)))
+             (refusal
+              (cond ((and explicit (not start)) "has no start record")
+                    ;; An id inherited from some other agent's environment
+                    ;; must not become this coordinator's identity.
+                    ((and parent-terminal (not (equal parent-terminal terminal-id)))
+                     "belongs to a different terminal"))))
+        (if refusal
+            (progn
+              (bp/agent-graph--diagnose
+               "Worker graph preparation refused: parent %s %s\n"
+               (bp/agent-graph--bounded explicit 128) refusal)
+              nil)
+          (let* ((type (format "%s" agent-type))
+                 (spawn-id (bp/agent-graph--uuid))
+                 (child-id (bp/agent-graph--uuid))
+                 (root (or parent-root child-id))
+                 (label (or (bp/agent-graph--bounded title) (format "%s worker" type)))
+                 (directory (expand-file-name worktree))
+                 (common `((spawn_id . ,spawn-id) (child_instance_id . ,child-id)
+                           (root_trace_id . ,root) (spawner . "emacs-agent")
+                           (spawn_tool_call_id . "emacs-agent-spawn")
+                           (runtime_type . ,type) (label . ,label)
+                           (cwd . ,directory)))
+                 (requested
+                  (if explicit
+                      (bp/agent-graph--control-record
+                       "spawn_requested"
+                       `((subject_instance_id . ,explicit)
+                         (parent_instance_id . ,explicit) ,@common))
+                    (bp/agent-graph--control-record
+                     "spawn_requested"
+                     `((parent_ref . ((kind . "terminal")
+                                      (key . ,(bp/agent-graph--bounded terminal-id 128))))
+                       ,@common)))))
+            (when requested
+              (when explicit
+                (bp/agent-graph--control-record
+                 "spawn_role" `((subject_instance_id . ,explicit)
+                                (parent_instance_id . ,explicit)
+                                (relation . "child") ,@common)))
+              (list :spawn_id spawn-id :child_instance_id child-id
+                    :parent_instance_id explicit :root_trace_id root
+                    :agent_type type :worktree directory :title label
+                    :environment
+                    (list (concat "AGENT_GRAPH_ASSIGNED_BY_SPAWNER=" spawn-id)
+                          (concat "AGENT_GRAPH_ROOT_TRACE_ID=" root)
+                          (concat "AGENT_GRAPH_INSTANCE_ID=" child-id)
+                          (concat "AGENT_GRAPH_PARENT_INSTANCE_ID=" (or explicit ""))
+                          (concat "AGENT_GRAPH_SPAWN_ID=" spawn-id)
+                          "AGENT_GRAPH_SPAWN_TOOL_CALL_ID=emacs-agent-spawn"
+                          (concat "AGENT_GRAPH_TASK_LABEL=" label)
+                          "AGENT_GRAPH_OWNER_PID="))))))
+    (error
+     (bp/agent-graph--diagnose "Worker graph preparation failed: %s\n"
+                               (error-message-string failure))
+     nil)))
+
+(defun bp/agent-graph--worker-environment (prepared)
+  "Return PREPARED's terminal environment strings."
+  (plist-get prepared :environment))
+
+(defun bp/agent-graph--worker-subject (prepared)
+  "Return the common payload naming PREPARED's spawn, about its parent."
+  `((subject_instance_id . ,(plist-get prepared :parent_instance_id))
+    (parent_instance_id . ,(plist-get prepared :parent_instance_id))
+    (root_trace_id . ,(plist-get prepared :root_trace_id))
+    (spawn_id . ,(plist-get prepared :spawn_id))
+    (child_instance_id . ,(plist-get prepared :child_instance_id))))
+
+(defun bp/agent-graph--worker-child (prepared)
+  "Return the common payload for an observation about PREPARED's child."
+  `((subject_instance_id . ,(plist-get prepared :child_instance_id))
+    (parent_instance_id . ,(plist-get prepared :parent_instance_id))
+    (root_trace_id . ,(plist-get prepared :root_trace_id))
+    (spawn_id . ,(plist-get prepared :spawn_id))))
+
+(defun bp/agent-graph--note-worker-launch (prepared terminal-id &optional failure)
+  "Record that PREPARED's terminal TERMINAL-ID was created, or its FAILURE.
+This is a launch attempt only.  The child is started when its own agent says
+so: a Pi child through its producer, Claude and Codex through their first hook."
+  (when prepared
+    (bp/agent-graph--control-record
+     (if failure "spawn_finished" "spawn_attempted")
+     (append (bp/agent-graph--worker-subject prepared)
+             (if failure
+                 `((exit_code . 1) (error . ,(bp/agent-graph--bounded failure 200)))
+               `((terminal_id . ,terminal-id)))))))
+
+(defvar-local bp/agent-graph--worker-identity nil
+  "The exact prepared identity for an Orca worker in this terminal buffer.")
+(defvar-local bp/agent-graph--worker-terminal-noted nil
+  "Non-nil after this worker's terminal lifecycle event was attempted.")
+(defvar-local bp/agent-graph--worker-started nil
+  "Non-nil once a non-Pi worker's own hook proved its agent started.")
+
+(defun bp/agent-graph-worker-hook (buffer agent-type event-name agent-session-id)
+  "Record what a Claude or Codex worker's own hook in BUFFER proves.
+Its first hook of any AGENT-TYPE EVENT-NAME but SessionEnd is the evidence
+that the prepared child started; a SessionEnd after that, that it ended.  Turn
+events are not mapped: hooks arrive unordered, and replaying them as status
+would invent sequences that never happened.  A Pi worker's producer owns its
+own journal, so this records nothing for it."
+  (condition-case failure
+      (when (buffer-live-p buffer)
+        (with-current-buffer buffer
+          (when-let ((prepared bp/agent-graph--worker-identity))
+            (unless (equal (plist-get prepared :agent_type) "pi")
+              (cond
+               ((and (not bp/agent-graph--worker-started)
+                     (not (equal event-name "SessionEnd")))
+                (when (bp/agent-graph--control-record
+                       "agent_started"
+                       (append (bp/agent-graph--worker-child prepared)
+                               `((runtime_type . ,(format "%s" (or agent-type
+                                                                  (plist-get prepared :agent_type))))
+                                 (role . "worker")
+                                 (label . ,(plist-get prepared :title))
+                                 (terminal_id . ,bp/agent-session-id)
+                                 (session_id . ,(bp/agent-graph--bounded agent-session-id 128))
+                                 (cwd . ,(plist-get prepared :worktree))
+                                 (evidence . "agent_hook"))))
+                  (setq-local bp/agent-graph--worker-started t)))
+               ((and bp/agent-graph--worker-started (equal event-name "SessionEnd"))
+                (bp/agent-graph--control-record
+                 "invocation_ended"
+                 (append (bp/agent-graph--worker-child prepared)
+                         '((reason . "agent_session_end") (evidence . "agent_hook"))))))))))
+    (error
+     (bp/agent-graph--diagnose "Worker hook metadata failed: %s\n"
+                               (error-message-string failure)))))
+
+(defun bp/agent-graph--worker-process-reason (process)
+  "Return the terminal-death reason for PROCESS, or nil while it is alive."
+  (pcase (process-status process)
+    ('exit "terminal_process_exited")
+    ('signal "terminal_process_signaled")
+    ('closed "terminal_process_closed")
+    ('failed "terminal_process_failed")
+    (_ nil)))
+
+(defun bp/agent-graph--record-worker-process (process)
+  "Record terminal death for PROCESS once, retaining its prepared identity."
+  (when-let ((reason (bp/agent-graph--worker-process-reason process))
+             (prepared (process-get process 'bp/agent-graph-worker))
+             (terminal-id (process-get process 'bp/agent-graph-worker-terminal)))
+    (let ((buffer (process-get process 'bp/agent-graph-worker-buffer)))
+      (unless (or (process-get process 'bp/agent-graph-worker-ended)
+                  (and (buffer-live-p buffer)
+                       (buffer-local-value 'bp/agent-graph--worker-terminal-noted
+                                           buffer)))
+        (process-put process 'bp/agent-graph-worker-ended t)
+        (when (buffer-live-p buffer)
+          (with-current-buffer buffer
+            (setq-local bp/agent-graph--worker-terminal-noted t)))
+        (bp/agent-graph--note-worker-terminal
+         prepared terminal-id reason)))))
+
+(defun bp/agent-graph--worker-process-sentinel (process event)
+  "Observe PROCESS's terminal EVENT, then run its original sentinel."
+  (unwind-protect
+      (condition-case failure
+          (bp/agent-graph--record-worker-process process)
+        (error
+         (bp/agent-graph--diagnose "Worker process metadata failed: %s\n"
+                                   (error-message-string failure))))
+    (when-let ((original (process-get process
+                                      'bp/agent-graph-worker-original-sentinel)))
+      (funcall original process event))))
+
+(defun bp/agent-graph--register-worker (buffer prepared)
+  "Attach PREPARED to BUFFER and watch its process without affecting the spawn."
+  (condition-case failure
+      (bp/agent-graph--register-worker-1 buffer prepared)
+    (error
+     (bp/agent-graph--diagnose "Worker registration metadata failed: %s\n"
+                               (error-message-string failure)))))
+
+(defun bp/agent-graph--register-worker-1 (buffer prepared)
+  "Attach PREPARED's identity to BUFFER and observe its terminal process.
+This never derives or mints an identity.  Terminals created without successful
+spawn preparation retain their legacy behavior and produce no graph agent."
+  (when (and (buffer-live-p buffer)
+             (plist-get prepared :child_instance_id))
+    (with-current-buffer buffer
+      (setq-local bp/agent-graph--worker-identity prepared)
+      (setq-local bp/agent-graph--worker-terminal-noted nil)
+      (setq-local bp/agent-graph--worker-started nil))
+    (when-let ((process (get-buffer-process buffer))
+               (worker-id (buffer-local-value 'bp/agent-session-id buffer)))
+      (process-put process 'bp/agent-graph-worker prepared)
+      (process-put process 'bp/agent-graph-worker-terminal worker-id)
+      (process-put process 'bp/agent-graph-worker-buffer buffer)
+      (if (bp/agent-graph--worker-process-reason process)
+          (bp/agent-graph--record-worker-process process)
+        (unless (process-get process 'bp/agent-graph-worker-sentinel)
+          (process-put process 'bp/agent-graph-worker-sentinel t)
+          (process-put process 'bp/agent-graph-worker-original-sentinel
+                       (process-sentinel process))
+          (set-process-sentinel
+           process #'bp/agent-graph--worker-process-sentinel))))))
+
+(defun bp/agent-graph--terminal-closed (buffer)
+  "Record BUFFER's terminal exit without disrupting its normal cleanup."
+  (condition-case failure
+      (bp/agent-graph--terminal-closed-1 buffer)
+    (error
+     (bp/agent-graph--diagnose "Worker cleanup metadata failed: %s\n"
+                               (error-message-string failure)))))
+
+(defun bp/agent-graph--terminal-closed-1 (buffer)
+  "Record BUFFER's terminal stop or loss without claiming model completion.
+A live shell killed with its buffer is an observed stop.  A buffer left behind
+by an already-dead shell is unknown process death instead.  ghostel owns its
+shell outside the Emacs process handle, so its native pid determines liveness."
+  (when (buffer-live-p buffer)
+    (with-current-buffer buffer
+      (when-let ((prepared bp/agent-graph--worker-identity)
+                 (worker-id bp/agent-session-id))
+        (unless bp/agent-graph--worker-terminal-noted
+          (let* ((process (get-buffer-process buffer))
+                 (live-shell
+                  (if (eq major-mode 'ghostel-mode)
+                      (when-let ((pid (bound-and-true-p ghostel--pid)))
+                        (and (integerp pid) (> pid 0) (process-attributes pid)))
+                    (and process (process-live-p process)))))
+            (setq-local bp/agent-graph--worker-terminal-noted t)
+            (when process
+              (process-put process 'bp/agent-graph-worker-ended t))
+            (bp/agent-graph--note-worker-terminal
+             prepared worker-id
+             (if live-shell "terminal_stopped" "terminal_buffer_closed")
+             (and live-shell t))))))))
+
+(defun bp/agent-graph--note-worker-terminal
+    (prepared terminal-id reason &optional stopped)
+  "Record TERMINAL-ID's lifecycle for PREPARED using REASON.
+STOPPED non-nil records an observed stop/kill; otherwise process death remains
+explicitly unknown.  Missing prepared identity is deliberately a no-op.  The
+observation is Emacs's, so it goes to the control journal, about the child."
+  (when (and prepared terminal-id (plist-get prepared :child_instance_id))
+    (bp/agent-graph--control-record
+     (if stopped "invocation_ended" "invocation_unknown")
+     (append (bp/agent-graph--worker-child prepared)
+             `((reason . ,reason) (terminal_id . ,terminal-id)
+               (evidence . "emacs-terminal"))))))
+
+(defun bp/agent-graph--mail-party (key address)
+  "Return a reference for mail KEY (a (KIND ID) list) or terminal ADDRESS.
+Replay resolves a session or terminal to the agent holding it at that moment
+and marks the endpoint with that evidence; it is not a claimed identity."
+  (cond
+   ((and (consp key) (car key) (cadr key))
+    `((kind . ,(bp/agent-graph--bounded (car key) 40))
+      (key . ,(bp/agent-graph--bounded (cadr key) 250))))
+   ((and (stringp address) (not (string-empty-p address)))
+    `((kind . "terminal") (key . ,(bp/agent-graph--bounded address 250))))))
+
+(defun bp/agent-graph-mail (kind messages &optional terminal-id)
+  "Record mail KIND for MESSAGES observed at TERMINAL-ID, without bodies.
+Only ids, endpoints, the type and a bounded subject are journaled."
+  (when (and (member kind '("mail_sent" "mail_delivered" "mail_read")) messages)
+    (dolist (message messages)
+      (when-let ((id (plist-get message :id)))
+        (bp/agent-graph--control-record
+         kind
+         `((message_id . ,(bp/agent-graph--bounded id 128))
+           (observer_ref . ,(bp/agent-graph--mail-party nil terminal-id))
+           (from . ,(bp/agent-graph--mail-party (plist-get message :from-key)
+                                                (plist-get message :from)))
+           (to . ,(bp/agent-graph--mail-party (plist-get message :to-key)
+                                              (plist-get message :to)))
+           (message_type . ,(bp/agent-graph--bounded (plist-get message :type) 80))
+           (subject . ,(bp/agent-graph--bounded (plist-get message :subject) 160))
+           (channel . "emacs-agent")))))))
+
+(defun bp/agent-graph-mail-sent (message)
+  "Publish MESSAGE's send transition, omitting its body."
+  (bp/agent-graph-mail "mail_sent" (list message) (plist-get message :from)))
+
+(defun bp/agent-graph-mail-delivered (messages)
+  "Publish delivery of MESSAGES to their recipient terminal."
+  (bp/agent-graph-mail "mail_delivered" messages (plist-get (car messages) :to)))
+
+(defun bp/agent-graph-mail-read (messages terminal-id)
+  "Publish the explicit read of MESSAGES by TERMINAL-ID."
+  (bp/agent-graph-mail "mail_read" messages terminal-id))
+
 (provide 'agent-graph)
 ;;; agent-graph.el ends here

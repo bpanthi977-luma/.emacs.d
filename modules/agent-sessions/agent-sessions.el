@@ -23,6 +23,7 @@
 ;; `bp/agent-orchestration-launch-commands', and a spawn is the first thing
 ;; that would notice it missing — long after this file loaded cleanly.
 (require 'format-spec)
+(require 'agent-graph)
 
 (defconst bp/agent-sessions--dir
   (file-name-directory (or load-file-name buffer-file-name
@@ -277,6 +278,9 @@ Populates the cache on first use; `bp/agent-sessions-refresh' clears it."
       cached)))
 
 (defun bp/agent-session--cleanup ()
+  ;; Graph lifecycle is metadata-only and keyed by the identity prepared for
+  ;; Orca workers.  Plain terminals and preparation failures remain no-ops.
+  (bp/agent-graph--terminal-closed (current-buffer))
   (when bp/agent-session-id
     (when (eq bp/agent-sessions--last-focused-buffer (current-buffer))
       (setq bp/agent-sessions--last-focused-buffer nil))
@@ -609,6 +613,7 @@ to the terminal that actually owns the event."
                                (current (plist-get existing :agent-session-id)))
                            (and sid current (not (equal sid current)))))))
     (when (and (buffer-live-p buf) (not stale-end))
+      (bp/agent-graph-worker-hook buf agent-type event-name agent-session-id)
       (let* ((info (bp/agent-session--repo-info (buffer-local-value 'default-directory buf)))
              ;; Parentage, in priority order: what a previous event already
              ;; recorded; the marker a fresh `b'-branch left on the buffer; or,
@@ -1059,12 +1064,14 @@ every manually marked row.  Record what was drawn; don't derive it twice.")
 (defun bp/agent-orchestration--pending-count (id)
   (length (bp/agent-orchestration--pending id)))
 
-(defun bp/agent-orchestration--consume (messages)
+(defun bp/agent-orchestration--consume (messages &optional reason terminal-id)
   "Mark MESSAGES read, in memory and in the database.
 Each plist carries `:read' from birth so this mutates the stored plist rather
 than a copy.  The database write is what stops a message being delivered twice
 across a restart; a failure to record it is reported rather than raised, since
-an agent reading its inbox must not fail because the database is busy."
+an agent reading its inbox must not fail because the database is busy.
+Only REASON `graph-read' reports an explicit read by TERMINAL-ID; automatic
+queue consumption calls this function without a reason."
   (let ((now (bp/agent-sessions--now)))
     (dolist (m messages)
       (plist-put m :read t)
@@ -1073,7 +1080,9 @@ an agent reading its inbox must not fail because the database is busy."
                           "UPDATE mail SET read_at = ? WHERE id = ?"
                           (list now (plist-get m :id)))
         (error (message "agent-sessions: could not mark mail read (%s)"
-                        (error-message-string err)))))))
+                        (error-message-string err))))))
+  (when (eq reason 'graph-read)
+    (bp/agent-graph-mail-read messages terminal-id)))
 
 (defun bp/agent-orchestration--row-badge (id)
   "The dashboard suffix announcing unread mail for ID, or an empty string."
@@ -6595,6 +6604,7 @@ stay idempotent; Codex consumes only after its CLI acknowledges ownership."
         (bp/agent-orchestration--paste
          buf (concat "$orca (/orca) agent mail arrived while you were idle.\n\n"
                      (bp/agent-orchestration--format-messages pending)))
+        (bp/agent-graph-mail-delivered pending)
         (bp/agent-sessions--refresh-if-visible)
         'delivered)
        ((and pending
@@ -6610,6 +6620,7 @@ stay idempotent; Codex consumes only after its CLI acknowledges ownership."
         ;; important than immediate delivery, and the unread record is safe.
         (when (bp/agent-orchestration--codex-queue session pending)
           (bp/agent-orchestration--consume pending)
+          (bp/agent-graph-mail-delivered pending)
           (bp/agent-sessions--refresh-if-visible)
           'queued))
        ((and pending
@@ -6623,6 +6634,7 @@ stay idempotent; Codex consumes only after its CLI acknowledges ownership."
                    (bp/agent-orchestration--claude-receptive-composer-p session))
                (bp/agent-orchestration--claude-queue session pending))
           (bp/agent-orchestration--consume pending)
+          (bp/agent-graph-mail-delivered pending)
           (bp/agent-sessions--refresh-if-visible)
           'queued))
        ((and pending (buffer-live-p buf)
@@ -6631,6 +6643,7 @@ stay idempotent; Codex consumes only after its CLI acknowledges ownership."
         (bp/agent-orchestration--paste
          buf (concat "$orca (/orca) agent mail arrived while you were idle.\n\n"
                      (bp/agent-orchestration--format-messages pending)))
+        (bp/agent-graph-mail-delivered pending)
         (bp/agent-sessions--refresh-if-visible)
         'delivered)))))
 
@@ -6929,7 +6942,8 @@ old customisation keeps working."
       (bp/agent-sessions--set-title-override buf title))))
 
 (defun bp/agent-orchestration-spawn (coordinator-id type worktree task
-                                                    &optional title model from)
+                                                    &optional title model from
+                                                    graph-parent)
   "Start a TYPE agent in WORKTREE on TASK, dispatched by COORDINATOR-ID.
 MODEL, when given, is the model name to launch that agent on, spelled into its
 command line by `bp/agent-orchestration-model-flags'.
@@ -6937,6 +6951,8 @@ FROM, when non-empty, is a mailbox COORDINATOR-ID holds the lock on: the worker
 then reports to that mailbox instead of to COORDINATOR-ID's terminal, so its
 reports reach whichever conversation plays the role when they arrive.  It is
 still nested under COORDINATOR-ID's terminal in the dashboard.
+GRAPH-PARENT, when non-empty, is the caller's own AGENT_GRAPH_INSTANCE_ID: the
+only evidence that lets the agent graph draw a spawn edge to the worker.
 Returns a string to print.  WORKTREE must already exist: allocating checkouts
 is the orchestrator's job, not this package's, so that nothing here can leave a
 stray worktree or branch behind."
@@ -6980,6 +6996,8 @@ stray worktree or branch behind."
              (label (if (and title (not (string-empty-p (string-trim title))))
                         (string-trim title)
                       (bp/agent-orchestration--task-title task)))
+             (prepared (bp/agent-graph--prepare-worker
+                        coordinator-id type worktree label graph-parent))
              ;; `--create-terminal' shows the new terminal in another window,
              ;; which is right when the user pressed `+' and wrong when an agent
              ;; spawned three workers in a row: the layout the user is reading
@@ -6987,14 +7005,24 @@ stray worktree or branch behind."
              ;; its process outlive the restored configuration.
              (buf (save-window-excursion
                     (let ((bp/agent-sessions--extra-terminal-env
-                           (list "EMACS_AGENT_ROLE=worker"
-                                 (format "EMACS_AGENT_COORDINATOR=%s" address)
-                                 (format "EMACS_AGENT_TASK_BRIEF=%s" brief))))
+                           (append
+                            (list "EMACS_AGENT_ROLE=worker"
+                                  (format "EMACS_AGENT_COORDINATOR=%s" address)
+                                  (format "EMACS_AGENT_TASK_BRIEF=%s" brief))
+                            (bp/agent-graph--worker-environment prepared))))
                       (bp/agent-sessions--create-terminal
                        dir (plist-get (bp/agent-session--repo-info dir) :worktree))))))
         (if (not (buffer-live-p buf))
-            "Could not create a terminal for the worker"
+            (progn
+              (bp/agent-graph--note-worker-launch
+               prepared nil "Could not create a terminal for the worker")
+              "Could not create a terminal for the worker")
           (let ((worker-id (buffer-local-value 'bp/agent-session-id buf)))
+            (bp/agent-graph--note-worker-launch
+             prepared worker-id
+             (unless worker-id "Worker terminal has no session identity"))
+            (when worker-id
+              (bp/agent-graph--register-worker buf prepared))
             (bp/agent-orchestration--mark-worker
              buf coordinator-id coordinator label)
             (bp/agent-sessions--terminal-send
@@ -7186,7 +7214,8 @@ the render path must never query the database.")
     (if (stringp claim)
         claim
       (let ((pending (bp/agent-mailbox--unread (car claim))))
-        (when consume (bp/agent-orchestration--consume pending))
+        (when consume
+          (bp/agent-orchestration--consume pending 'graph-read id))
         (when pending
           (bp/agent-mailboxes--reload)
           (bp/agent-sessions--refresh-if-visible))
@@ -7251,6 +7280,7 @@ Only recorded: the holder collects it with its next wait."
    (concat "mailbox " dir))
   (bp/agent-mailboxes--reload)
   (bp/agent-sessions--refresh-if-visible)
+  (bp/agent-graph-mail-sent msg)
   (format "Sent %s to mailbox %s" (plist-get msg :type) dir))
 
 (defun bp/agent-orchestration-send (from-id to type subject body &optional from)
@@ -7312,6 +7342,7 @@ are filed there."
                           (bp/agent-orchestration--revive-recipient
                            from-id sender recipient msg)))
                   (bp/agent-orchestration--store-message current-id msg)
+                  (bp/agent-graph-mail-sent msg)
                   (when claim
                     (bp/agent-mailbox--archive-sent
                      msg from-id sender (car claim)
@@ -7356,7 +7387,8 @@ wait is just a check repeated until one returns something."
      (t
       (bp/agent-orchestration--hydrate id)
       (let ((pending (bp/agent-orchestration--pending id)))
-        (when consume (bp/agent-orchestration--consume pending))
+        (when consume
+          (bp/agent-orchestration--consume pending 'graph-read id))
         (when pending (bp/agent-sessions--refresh-if-visible))
         (bp/agent-orchestration--format-messages pending))))))
 
