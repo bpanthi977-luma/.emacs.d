@@ -126,8 +126,14 @@ export class GraphServer {
       // Do not expose the credential in a public HTML response. The one-time
       // view URL supplies it; the JS immediately removes it and upgrades to
       // a same-site HttpOnly cookie. Subsequent reloads authenticate by it.
-      if(!this.secret(request) && !this.validSecret(this.query(request).get("token")))
-        return this.respond(response,401,{error:"unauthorized"});
+      if(!this.secret(request) && !this.validSecret(this.query(request).get("token"))) {
+        // A person lands here from a bare URL or a browser that was never
+        // signed in to this token.  Say how to get in.
+        response.writeHead(401,{"Content-Type":"text/plain; charset=utf-8","Cache-Control":"no-store",
+          "X-Content-Type-Options":"nosniff"});
+        return response.end("Unauthorized. Open the graph from Emacs with M-x bp/agent-graph-view: it "+
+          "opens a one-time link that signs this browser in.\n");
+      }
       if(request.method!=="GET") return this.respond(response,405,{error:"method not allowed"});
       const html=fs.readFileSync(path.join(ownDir,"agent-graph-view.html"),"utf8")
         .replace("__GRAPH_TOKEN__",esc(this.token));
@@ -203,6 +209,17 @@ async function existingHealthy(transport,file,outboxRoot) {
     return health.file===file && health.outbox_root===outboxRoot;
   } catch {return false;}
 }
+/** The previous collector's token, if its transport file is still private.
+ * Reusing it keeps a signed-in browser's cookie valid across a restart; a
+ * readable-by-others or malformed file is never trusted. */
+export function previousToken(transport) {
+  try {
+    const stat=fs.statSync(transport);
+    if((stat.mode&0o077)!==0 || (process.getuid && stat.uid!==process.getuid())) return null;
+    const token=JSON.parse(fs.readFileSync(transport,"utf8")).token;
+    return typeof token==="string" && /^[0-9a-f]{64}$/.test(token) ? token : null;
+  } catch { return null; }
+}
 export async function main(options={}) {
   const file=options.file || process.env.AGENT_GRAPH_DB || path.join(os.homedir(),".emacs.d/agent-sessions.db");
   const outboxRoot=options.outboxRoot || process.env.AGENT_GRAPH_OUTBOX_ROOT || path.join(os.homedir(),".pi/agent/graph-outbox");
@@ -210,7 +227,7 @@ export async function main(options={}) {
   if(!options.fresh && await existingHealthy(transport,file,outboxRoot)) {
     process.stdout.write(JSON.stringify({reused:true,transport})+"\n");return null;
   }
-  const server=new GraphServer(options);
+  const server=new GraphServer({...options,token:options.token||previousToken(transport)||undefined});
   const result=await server.start();process.stdout.write(JSON.stringify({reused:false,...result})+"\n");
   const stop=()=>{void server.stop().finally(()=>process.exit(0));};
   process.once("SIGTERM",stop);process.once("SIGINT",stop);
