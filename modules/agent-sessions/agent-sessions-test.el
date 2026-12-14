@@ -1103,6 +1103,67 @@ old screen.  Mail used to wait there until the human submitted a prompt."
         (when (buffer-live-p term)
           (kill-buffer term))))))
 
+(ert-deftest bp/agent-sessions-migrates-session-parent-columns ()
+  (bp/agent-sessions-test--with-temp-db
+    (let ((db (bp/agent-sessions--db)))
+      ;; Reproduce the schema this version upgrades, then migrate in place.
+      (sqlite-execute db "ALTER TABLE sessions DROP COLUMN parent_label")
+      (sqlite-execute db "ALTER TABLE sessions DROP COLUMN parent_sid")
+      (sqlite-execute db "UPDATE meta SET value = '3' WHERE key = 'schema_version'")
+      (bp/agent-sessions--db-migrate db)
+      (should (equal '(("parent_sid") ("parent_label"))
+                     (sqlite-select
+                      db "SELECT name FROM pragma_table_info('sessions')
+                           WHERE name IN ('parent_sid', 'parent_label')")))
+      (should (equal '(("4"))
+                     (sqlite-select db "SELECT value FROM meta
+                                         WHERE key = 'schema_version'"))))))
+
+(ert-deftest bp/agent-sessions-restores-worker-parent-before-first-hook ()
+  (bp/agent-sessions-test--with-temp-db
+    (let ((bp/agent-sessions (make-hash-table :test 'equal))
+          (bp/agent-session-id->buffer (make-hash-table :test 'equal))
+          (counter 0)
+          bufs)
+      (unwind-protect
+          (cl-letf (((symbol-function 'bp/agent-session--repo-info)
+                     (lambda (_) (list :worktree "wt" :worktree-path "/tmp")))
+                    ((symbol-function 'bp/agent-session--spawn)
+                     (lambda (_worktree _type _sid _commands parent _prompt)
+                       (let ((buf (generate-new-buffer " *agent-parent-restore*")))
+                         (push buf bufs)
+                         (with-current-buffer buf
+                           (setq-local bp/agent-session-id
+                                       (format "1-%d" (cl-incf counter)))
+                           (setq-local bp/agent-session--branched-from parent))
+                         (bp/agent-sessions--log-open buf)
+                         buf))))
+            (let ((original (bp/agent-session--spawn
+                             "/tmp" 'pi "child-sid"
+                             bp/agent-session-resume-commands nil nil)))
+              (with-current-buffer original
+                (setq-local bp/agent-session--branched-from
+                            '("parent-sid" . "Parent task")))
+              (bp/agent-sessions--log-update original "pi" "child-sid"))
+            (let* ((row (car (bp/agent-sessions--log-rows
+                              "agent_sid = ?" (list "child-sid"))))
+                   (parent '("parent-sid" . "Parent task")))
+              (should (equal parent (plist-get row :branched-from)))
+              (let ((restored (bp/agent-sessions--restore-row row)))
+                ;; The marker exists at construction, before SessionStart or
+                ;; any other hook could reconstruct the registry entry.
+                (should (equal parent
+                               (buffer-local-value
+                                'bp/agent-session--branched-from restored)))
+                (should (equal parent
+                               (plist-get
+                                (car (bp/agent-sessions--log-rows
+                                      "agent_sid = ?" (list "child-sid")))
+                                :branched-from))))))
+        (dolist (buf bufs)
+          (when (buffer-live-p buf)
+            (kill-buffer buf)))))))
+
 (ert-deftest bp/agent-sessions-never-prompted-claude-is-not-resumable ()
   (let* ((config (make-temp-file "agent-claude-config-" t))
          (process-environment (cons (concat "CLAUDE_CONFIG_DIR=" config)
