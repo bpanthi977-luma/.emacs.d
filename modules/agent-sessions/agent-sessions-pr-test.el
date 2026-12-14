@@ -3,6 +3,14 @@
 (require 'ert)
 (require 'cl-lib)
 (require 'agent-sessions)
+
+;; Mail, spawn and terminal code paths append agent-graph control events.  A
+;; test must never write into the user's real outbox, which the live collector
+;; ingests into the shared graph, so the whole run gets a private one.
+(setq bp/agent-graph-outbox-root
+      (file-name-as-directory (make-temp-file "agent-graph-test-outbox-" t)))
+(add-hook 'kill-emacs-hook
+          (lambda () (ignore-errors (delete-directory bp/agent-graph-outbox-root t))))
 (require 'agent-sessions-test)
 
 (defmacro bp/agent-sessions-pr-test--isolated (&rest body)
