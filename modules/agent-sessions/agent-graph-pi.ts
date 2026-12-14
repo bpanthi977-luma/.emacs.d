@@ -251,12 +251,23 @@ interface ActiveWait {
   payload: Record<string, unknown>;
 }
 
-let currentJournal: GraphJournal | null = null;
-const activeWaits = new Map<string, ActiveWait>();
-let cancelledShutdown = false;
-let invocationEnded = false;
+// Pi loads every extension through its own jiti instance with moduleCache
+// disabled, so the subagent extension's `import "../agent-graph-pi.ts"` gets a
+// separate copy of this module.  Module-level state would leave that copy with
+// no active invocation, and every native child would launch uncorrelated.
+// The invocation state therefore lives in one per-process registry.
+interface InvocationState {
+  journal: GraphJournal | null;
+  activeWaits: Map<string, ActiveWait>;
+  cancelledShutdown: boolean;
+  invocationEnded: boolean;
+}
+const STATE_KEY = Symbol.for("bp.agent-graph-pi.invocation");
+const state: InvocationState = ((globalThis as any)[STATE_KEY] ??= {
+  journal: null, activeWaits: new Map(), cancelledShutdown: false, invocationEnded: false,
+});
 
-export function activeGraphJournal(): GraphJournal | null { return currentJournal; }
+export function activeGraphJournal(): GraphJournal | null { return state.journal; }
 
 function initialIdentity(reason: string): GraphIdentity {
   const assigned = nonEmpty(process.env.AGENT_GRAPH_ASSIGNED_BY_SPAWNER);
@@ -320,14 +331,14 @@ function toolTraceEnabled(): boolean {
 }
 
 function beginInvocation(event: any, ctx: any): void {
-  cancelledShutdown = false;
-  invocationEnded = false;
-  const old = currentJournal;
-  currentJournal = null;
+  state.cancelledShutdown = false;
+  state.invocationEnded = false;
+  const old = state.journal;
+  state.journal = null;
   if (old) old.record("invocation_unknown", { reason: "session_replaced" });
   const identity = initialIdentity(event.reason);
   const journal = new GraphJournal({ identity });
-  currentJournal = journal;
+  state.journal = journal;
   publishIdentity(identity);
   const sessionId = ctx.sessionManager?.getSessionId?.();
   const isResumed = event.reason === "resume";
@@ -345,10 +356,10 @@ function beginInvocation(event: any, ctx: any): void {
 
 /** Correlation is created before spawn, never inferred from the child's PID. */
 export function prepareSubagent(
-  agent: string, task: string, cwd: string, toolCallId: string,
+  agent: string, _task: string, cwd: string, toolCallId: string,
   baseEnv: NodeJS.ProcessEnv = process.env,
 ): ChildTrace {
-  const parent = currentJournal;
+  const parent = state.journal;
   const id = randomUUID();
   const spawnId = randomUUID();
   const identity: GraphIdentity = {
@@ -363,7 +374,7 @@ export function prepareSubagent(
     parent_instance_id: parent.identity.agent_instance_id,
     spawn_id: spawnId, spawn_tool_call_id: toolCallId,
     child_instance_id: id, spawner: "pi-subagent", runtime_type: "pi",
-    label: agent, task_preview: task.slice(0, 200), cwd,
+    label: agent, cwd,
   });
   if (!requested) throw new Error("Could not durably record the subagent spawn");
   parent.record("spawn_role", {
@@ -403,32 +414,32 @@ export function prepareSubagent(
 export default function agentGraphPi(pi: any): void {
   pi.on("session_start", beginInvocation);
   pi.on("before_agent_start", (_event: any, ctx: any) => {
-    if (!currentJournal) beginInvocation({ reason: "startup" }, ctx);
-    currentJournal?.record("turn_started", { actor: "user", model: modelRef(ctx) }, false);
+    if (!state.journal) beginInvocation({ reason: "startup" }, ctx);
+    state.journal?.record("turn_started", { actor: "user", model: modelRef(ctx) }, false);
   });
   pi.on("agent_end", (event: any, _ctx: any) => {
     const messages = Array.isArray(event.messages) ? event.messages : [];
     const last = messages[messages.length - 1];
-    currentJournal?.record("turn_ended", {
+    state.journal?.record("turn_ended", {
       message_count: messages.length,
       stop_reason: text(last?.stopReason, 50),
       error: text(last?.errorMessage),
     });
   });
   pi.on("tool_execution_start", (event: any, _ctx: any) => {
-    const journal = currentJournal;
+    const journal = state.journal;
     if (toolTraceEnabled()) journal?.record("tool_started", {
       tool_call_id: text(event.toolCallId, 128), tool_name: text(event.toolName, 128),
     }, false);
     const descriptor = journal && waitDescriptor(event);
     if (!descriptor) return;
     const payload = { wait_id: event.toolCallId, ...descriptor };
-    activeWaits.set(event.toolCallId, { journal, payload });
+    state.activeWaits.set(event.toolCallId, { journal, payload });
     journal.record("wait_started", payload);
   });
   pi.on("tool_execution_end", (event: any, _ctx: any) => {
-    const wait = activeWaits.get(event.toolCallId);
-    const journal = wait?.journal || currentJournal;
+    const wait = state.activeWaits.get(event.toolCallId);
+    const journal = wait?.journal || state.journal;
     if (toolTraceEnabled()) journal?.record("tool_ended", {
       tool_call_id: text(event.toolCallId, 128), tool_name: text(event.toolName, 128),
       is_error: Boolean(event.isError),
@@ -437,33 +448,33 @@ export default function agentGraphPi(pi: any): void {
     try {
       wait.journal.record("wait_ended", wait.payload);
     } finally {
-      activeWaits.delete(event.toolCallId);
+      state.activeWaits.delete(event.toolCallId);
     }
   });
   pi.on("auto_retry_start", (event: any, _ctx: any) => {
-    currentJournal?.record("retry", { attempt: event.attempt,
+    state.journal?.record("retry", { attempt: event.attempt,
       max_retries: event.maxRetries, delay_ms: event.delayMs,
       error: text(event.errorMessage) }, false);
   });
   pi.on("session_shutdown", (event: any, _ctx: any) => {
-    if (cancelledShutdown) return;
-    cancelledShutdown = true;
-    if (!invocationEnded) {
-      invocationEnded = true;
-      currentJournal?.record("invocation_ended", { reason: event.reason,
+    if (state.cancelledShutdown) return;
+    state.cancelledShutdown = true;
+    if (!state.invocationEnded) {
+      state.invocationEnded = true;
+      state.journal?.record("invocation_ended", { reason: event.reason,
         target_session_file: event.targetSessionFile });
     }
   });
   pi.on("session_info_changed", (event: any, _ctx: any) => {
-    currentJournal?.record("label", { label: text(event.name, 200) }, false);
+    state.journal?.record("label", { label: text(event.name, 200) }, false);
   });
   // Passive supervision is an extra edge, never the lineage of the child's
   // work. Avoid blocking subagent exit merely to wait for a running child.
   if (typeof process.once === "function") {
     process.once("beforeExit", () => {
-      if (!invocationEnded) {
-        invocationEnded = true;
-        currentJournal?.record("invocation_ended", { reason: "before_exit" });
+      if (!state.invocationEnded) {
+        state.invocationEnded = true;
+        state.journal?.record("invocation_ended", { reason: "before_exit" });
       }
     });
   }
