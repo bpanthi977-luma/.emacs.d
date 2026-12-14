@@ -101,12 +101,19 @@ function blankNode(id, event) {
     explicit_spawn:false, session_started:false, conflicts:[] };
 }
 function edgeKey(kind,id) { return `${kind}:${id}`; }
+/** Emacs's own journal: observations about other agents, never an agent. */
+export const CONTROL_PREFIX = "emacs-control-";
+export function isControlWriter(id) { return typeof id === "string" && id.startsWith(CONTROL_PREFIX); }
 export function projectEvents(events, options = {}) {
   const at = options.at ? validTime(options.at) : null;
   if (options.at && !at) throw new Error(`Invalid --at timestamp: ${options.at}`);
   const reconciling = options.reconcile !== false && !at;
   const nodes = new Map(), edges = new Map(), spawns = new Map(), messages = new Map();
   const conflicts = [];
+  // Who held a terminal or agent session at each moment of replay.  A mail
+  // endpoint or legacy coordinator named only by terminal resolves through
+  // these, and the result is labelled with that evidence, never as identity.
+  const terminals = new Map(), sessions = new Map();
   const now = options.now || new Date().toISOString();
   const ordered = events.filter(e => !at || e.occurred_at <= at).map((e, index) => ({e,index}))
     .sort((a,b) => a.e.occurred_at.localeCompare(b.e.occurred_at) ||
@@ -127,6 +134,8 @@ export function projectEvents(events, options = {}) {
         }
       }
       n[key] = value;
+      if (key === "terminal_id") terminals.set(value,id);
+      if (key === "session_id") sessions.set(value,id);
     }
     n.last_event_at = n.last_event_at > event.occurred_at ? n.last_event_at : event.occurred_at;
     n.first_seen_at = n.first_seen_at < event.occurred_at ? n.first_seen_at : event.occurred_at;
@@ -153,19 +162,32 @@ export function projectEvents(events, options = {}) {
       "mail_sent":"unread","mail_read":"read"})[event.kind] || fields.status || e.status;
     return e;
   }
+  function resolve(kind,key) {
+    return kind === "terminal" ? terminals.get(key) : kind === "session" ? sessions.get(key) : undefined;
+  }
   function party(value,event) {
     if (!value || typeof value !== "object") return {kind:"unknown",id:"unknown"};
     if (validId(value.agent_instance_id)) return {kind:"agent",id:value.agent_instance_id};
     const terminal = text(value.terminal_id);
-    if (terminal) return {kind:"terminal",id:terminal};
-    if (value.kind && text(value.key)) return {kind:String(value.kind),id:String(value.key)};
+    const kind = terminal ? "terminal" : text(value.kind), key = terminal || text(value.key);
+    if (kind && key) {
+      const agent = resolve(kind,key);
+      return agent ? {kind:"agent",id:agent,evidence:kind} : {kind:String(kind),id:String(key)};
+    }
     return {kind:"unknown",id:"unknown"};
   }
+  const SUBJECTLESS = new Set(["spawn_requested","spawn_role","spawn_attempted","spawn_finished",
+    "mail_sent","mail_delivered","mail_read","mail_shell_deferred"]);
   for (const {e:event,index} of ordered) {
     const p = event.payload;
-    const id = event.agent_instance_id;
-    const n = node(id,event, text(p.root_trace_id) ? {root_trace_id:p.root_trace_id} : {});
+    // An agent's events are about itself.  A control-plane event is about the
+    // agent its subject names, or (legacy spawns, mail) about no agent at all.
+    const control = isControlWriter(event.agent_instance_id);
+    const id = control ? validId(p.subject_instance_id) : event.agent_instance_id;
+    if (!id && !SUBJECTLESS.has(event.kind)) continue;
+    const n = id ? node(id,event, text(p.root_trace_id) ? {root_trace_id:p.root_trace_id} : {}) : null;
     if (["agent_started","agent_resumed","agent_inferred"].includes(event.kind)) {
+      if (control) n.started_evidence = text(p.evidence,"emacs-control");
       node(id,event,{runtime_type:text(p.runtime_type,"pi"),role:text(p.role,"interactive"),
         label:text(p.task_label,text(p.label,n.label)),terminal_id:text(p.terminal_id),
         session_id:text(p.session_id),cwd:text(p.cwd),process:object(p.process),model:object(p.model),
@@ -185,11 +207,15 @@ export function projectEvents(events, options = {}) {
       if (["error","aborted"].includes(p.stop_reason)) n.status = p.stop_reason;
       else if (n.status !== "stopped") n.status = "idle";
     } else if (event.kind === "invocation_ended") {
-      n.status = "stopped"; n.exit_reason = text(p.reason);
-      // Only a second, now-terminated state is terminal. An earlier record
-      // that physically arrives later cannot reopen this node.
+      // The first observed end wins: a later terminal close must not replace
+      // the agent's own reason for having stopped.
+      if (n.status !== "stopped") { n.status = "stopped"; n.exit_reason = text(p.reason); }
     } else if (event.kind === "invocation_unknown") {
-      n.previous_status ||= n.status; n.status = "unknown"; n.exit_reason = text(p.reason);
+      // Losing sight of a process that already reported its own end is not
+      // new evidence about it.
+      if (n.status !== "stopped") {
+        n.previous_status ||= n.status; n.status = "unknown"; n.exit_reason = text(p.reason);
+      }
     } else if (event.kind === "label") {
       n.label = text(p.label,n.label);
     } else {
@@ -198,16 +224,27 @@ export function projectEvents(events, options = {}) {
         const childId = validId(p.child_instance_id);
         const spawnId = text(p.spawn_id);
         if (childId && spawnId) {
-          const child = node(childId,event,{root_trace_id:text(p.root_trace_id)||n.root_trace_id,
-            parent_instance_id: id === childId ? n.parent_instance_id : id,
+          // A parent exists only when the spawner named itself.  Without one
+          // the child is a root; its coordinator's terminal may still be shown
+          // as inferred ancestry, distinct from a spawn edge.
+          const parentId = !id ? null : id === childId ? n.parent_instance_id : id;
+          const child = node(childId,event,{root_trace_id:text(p.root_trace_id)||n?.root_trace_id,
+            parent_instance_id:parentId,
             runtime_type:text(p.runtime_type,"pi"),label:text(p.label),
-            spawn_id:spawnId,cwd:text(p.cwd),explicit_spawn:true});
+            spawn_id:spawnId,cwd:text(p.cwd),explicit_spawn:Boolean(parentId)});
           if (event.kind === "spawn_requested" && !child.session_started && child.status === "unknown") child.status = "starting";
-          const tail = event.kind === "spawn_role" ? "child" : "spawn";
-          edge(tail,spawnId,event,{from:id,to:childId,parent_instance_id:id,child_instance_id:childId,
-            root_trace_id:text(p.root_trace_id),runtime_type:text(p.runtime_type),
-            spawner:text(p.spawner),tool_call_id:text(p.spawn_tool_call_id)});
-          const state = {id:spawnId,from:id,to:childId,tool_call_id:text(p.spawn_tool_call_id),
+          if (parentId) {
+            const tail = event.kind === "spawn_role" ? "child" : "spawn";
+            edge(tail,spawnId,event,{from:parentId,to:childId,parent_instance_id:parentId,child_instance_id:childId,
+              root_trace_id:text(p.root_trace_id),runtime_type:text(p.runtime_type),
+              spawner:text(p.spawner),tool_call_id:text(p.spawn_tool_call_id),
+              observed_by:control?"emacs-control":undefined});
+          } else if (event.kind === "spawn_requested") {
+            const ref = object(p.parent_ref), inferred = resolve(text(ref.kind),text(ref.key));
+            if (inferred && inferred !== childId) edge("child_inferred",spawnId,event,{from:inferred,to:childId,
+              evidence:`coordinator_${ref.kind}`,spawner:text(p.spawner)});
+          }
+          const state = {id:spawnId,from:parentId,to:childId,tool_call_id:text(p.spawn_tool_call_id),
             requested_at:event.occurred_at,status:"requested"};
           if (!spawns.has(spawnId)) spawns.set(spawnId,state);
         }
@@ -218,7 +255,7 @@ export function projectEvents(events, options = {}) {
           const child = node(spawn.to,event);
           node(spawn.to,event,{terminal_id:text(p.terminal_id)});
           child.process ||= object(p.process);
-          edge("spawn",spawn.id,event,{});
+          if (edges.has(edgeKey("spawn",spawn.id))) edge("spawn",spawn.id,event,{});
         }
       } else if (event.kind === "spawn_finished") {
         const spawn = spawns.get(text(p.spawn_id));
@@ -228,6 +265,7 @@ export function projectEvents(events, options = {}) {
             const child = node(spawn.to,event);
             if (!child.session_started) child.status = p.error || p.exit_code !== 0 ? "launch_failed" : "unknown";
           }
+          if (edges.has(edgeKey("spawn",spawn.id))) edge("spawn",spawn.id,event,{exit_code:p.exit_code});
         }
       } else if (event.kind === "child_matched") {
         edge("child_inferred",text(p.child_instance_id),event,{from:id,to:text(p.child_instance_id),
