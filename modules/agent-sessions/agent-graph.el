@@ -654,6 +654,10 @@ so: a Pi child through its producer, Claude and Codex through their first hook."
   "Non-nil after this worker's terminal lifecycle event was attempted.")
 (defvar-local bp/agent-graph--worker-started nil
   "Non-nil once a non-Pi worker's own hook proved its agent started.")
+(defvar-local bp/agent-graph--worker-process nil
+  "The terminal process watched for this worker.
+Kept because `get-buffer-process' may no longer return it while the buffer
+is being killed (ghostel), and its sentinel must then know the end is noted.")
 
 (defun bp/agent-graph-worker-hook (buffer agent-type event-name agent-session-id)
   "Record what a Claude or Codex worker's own hook in BUFFER proves.
@@ -752,6 +756,8 @@ spawn preparation retain their legacy behavior and produce no graph agent."
       (process-put process 'bp/agent-graph-worker prepared)
       (process-put process 'bp/agent-graph-worker-terminal worker-id)
       (process-put process 'bp/agent-graph-worker-buffer buffer)
+      (with-current-buffer buffer
+        (setq-local bp/agent-graph--worker-process process))
       (if (bp/agent-graph--worker-process-reason process)
           (bp/agent-graph--record-worker-process process)
         (unless (process-get process 'bp/agent-graph-worker-sentinel)
@@ -779,7 +785,8 @@ shell outside the Emacs process handle, so its native pid determines liveness."
       (when-let ((prepared bp/agent-graph--worker-identity)
                  (worker-id bp/agent-session-id))
         (unless bp/agent-graph--worker-terminal-noted
-          (let* ((process (get-buffer-process buffer))
+          (let* ((process (or (get-buffer-process buffer)
+                              bp/agent-graph--worker-process))
                  (live-shell
                   (if (eq major-mode 'ghostel-mode)
                       (when-let ((pid (bound-and-true-p ghostel--pid)))
