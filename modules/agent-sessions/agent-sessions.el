@@ -1435,7 +1435,7 @@ order (e.g. for buffers with no creation stamp)."
   "SQLite file holding the notes, the manual order, and the session log."
   :type 'file)
 
-(defconst bp/agent-sessions--schema-version 3)
+(defconst bp/agent-sessions--schema-version 4)
 
 (defvar bp/agent-sessions--db nil
   "Open SQLite handle, or nil before the database is first used.")
@@ -1459,6 +1459,8 @@ order (e.g. for buffers with no creation stamp)."
        repo         TEXT,
        label        TEXT,
        title        TEXT,
+       parent_sid   TEXT,
+       parent_label TEXT,
        opened_at    INTEGER NOT NULL,
        closed_at    INTEGER,
        close_reason TEXT)"
@@ -1672,7 +1674,16 @@ Schema migrations are handled by `bp/agent-sessions--db-migrate'.")
     (sqlite-execute db "ALTER TABLE folders_v3 RENAME TO folders")
     (sqlite-execute db "UPDATE meta SET value = '3' WHERE key = 'schema_version'")
     (when (boundp 'bp/agent-sessions--folders-loaded-p)
-      (setq bp/agent-sessions--folders-loaded-p nil))))
+      (setq bp/agent-sessions--folders-loaded-p nil)))
+  (when (< (string-to-number (or (caar (sqlite-select db
+                                                "SELECT value FROM meta WHERE key = 'schema_version'"))
+                                 "0")) 4)
+    (dolist (column '("parent_sid" "parent_label"))
+      (unless (sqlite-select db "SELECT 1 FROM pragma_table_info('sessions')
+                                   WHERE name = ?" (list column))
+        (sqlite-execute db (format "ALTER TABLE sessions ADD COLUMN %s TEXT"
+                                   column))))
+    (sqlite-execute db "UPDATE meta SET value = '4' WHERE key = 'schema_version'")))
 
 (defun bp/agent-sessions--now () (truncate (float-time)))
 
@@ -1818,7 +1829,7 @@ On the buffer rather than looked up, because a terminal can run several agent
 sessions in turn and each gets its own row.")
 
 (defvar-local bp/agent-session--log-state nil
-  "Last (AGENT-SID AGENT-TYPE TITLE) written for `bp/agent-session--log-row'.
+  "Last (AGENT-SID AGENT-TYPE TITLE PARENT-SID PARENT-LABEL) logged here.
 Compared before every write so a busy session touches the database once per
 agent session instead of once per hook event.  The dashboard re-renders on
 every event; the database must stay off that path.")
@@ -1881,7 +1892,8 @@ why a `sid == parent-sid' test must not go anywhere near that logic."
   "Bring BUF's session-log row in line with the hook event just processed."
   (with-current-buffer buf
     (let* ((title (or bp/agent-session-title-override bp/agent-session-title))
-           (state (list agent-sid agent-type title)))
+           (parent bp/agent-session--branched-from)
+           (state (list agent-sid agent-type title (car parent) (cdr parent))))
       (unless (or (equal state bp/agent-session--log-state)
                   (and agent-sid
                        (equal agent-sid bp/agent-session--log-ended-sid)))
@@ -1894,9 +1906,10 @@ why a `sid == parent-sid' test must not go anywhere near that logic."
             (bp/agent-sessions--log-open buf))
           (sqlite-execute (bp/agent-sessions--db)
                           "UPDATE sessions
-                              SET agent_type = ?, agent_sid = ?, title = ?
+                              SET agent_type = ?, agent_sid = ?, title = ?,
+                                  parent_sid = ?, parent_label = ?
                             WHERE id = ?"
-                          (list agent-type agent-sid title
+                          (list agent-type agent-sid title (car parent) (cdr parent)
                                 bp/agent-session--log-row))
           (setq-local bp/agent-session--log-state state))))))
 
@@ -5286,14 +5299,15 @@ buffer."
 
 ;;;###autoload
 (defun bp/agent-session-start (worktree-path agent-type session-id
-                                             &optional initial-prompt)
+                                             &optional initial-prompt branched-from)
   "Open a vterm in WORKTREE-PATH and resume AGENT-TYPE's SESSION-ID.
 AGENT-TYPE is a symbol such as `claude' or `codex'.  This is the target of
 the `elisp:' links produced by `org-store-link' on a session row.  When
-INITIAL-PROMPT is non-nil, submit it as the resumed session's first prompt."
+INITIAL-PROMPT is non-nil, submit it as the resumed session's first prompt.
+BRANCHED-FROM is the resumed session's saved (PARENT-SID . LABEL), if any."
   (let ((buf (bp/agent-session--spawn
               worktree-path agent-type session-id
-              bp/agent-session-resume-commands nil initial-prompt)))
+              bp/agent-session-resume-commands branched-from initial-prompt)))
     (when (buffer-live-p buf)
       (with-current-buffer buf
         (setq-local bp/agent-session--resuming-session-id session-id))
@@ -5349,12 +5363,16 @@ session id are skipped — a bare terminal has nothing to resume, and `+' opens
 one anyway."
   (mapcar
    (lambda (r)
-     (pcase-let ((`(,sid ,type ,worktree ,label ,title ,closed ,reason) r))
+     (pcase-let ((`(,sid ,type ,worktree ,label ,title ,parent-sid ,parent-label
+                         ,closed ,reason) r))
        (list :agent-sid sid :agent-type type :worktree worktree
-             :label label :title title :closed-at closed :reason reason)))
+             :label label :title title
+             :branched-from (and parent-sid (cons parent-sid parent-label))
+             :closed-at closed :reason reason)))
    (sqlite-select
     (bp/agent-sessions--db)
     (concat "SELECT agent_sid, agent_type, worktree, label, title,
+                    parent_sid, parent_label,
                     MAX(closed_at) AS closed_at, close_reason
                FROM sessions
               WHERE agent_sid IS NOT NULL AND agent_type IS NOT NULL AND "
@@ -5424,7 +5442,8 @@ opened and never prompted is logged all the same, and resuming it fails with
       (message "Never prompted, nothing to resume: %s" sid))
      (t
       (bp/agent-sessions--restore-title
-       (bp/agent-session-start wt type sid) row)))))
+       (bp/agent-session-start wt type sid nil (plist-get row :branched-from))
+       row)))))
 
 ;;;###autoload
 (defun bp/agent-sessions-restore ()
