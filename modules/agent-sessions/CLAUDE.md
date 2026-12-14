@@ -147,6 +147,15 @@ case: it logs an id at `SessionStart` that has no transcript until the first
 message. Restore therefore checks for the transcript, and skips a session that
 was never prompted instead of opening a terminal that fails.
 
+**A worker's dashboard parent is restore metadata too.** The `:branched-from'
+link is buffer-local while the worker runs, so storing it only in the registry
+would make `restore-previous' rebuild every worker as a root session. Schema 4
+therefore records the parent session id and label with the child's logged
+identity. Restoration passes that pair back into terminal creation, before
+the first log write or agent hook; the existing nesting path needs no special
+case for restored workers. Keeping the parent's durable id rather than its
+old terminal id is what lets the link reach the parent's restored terminal.
+
 **A reorder writes two rows, not the group.** `M-n`/`M-p` are adjacent
 transpositions, and `--merge-order` turns one into a list differing from the
 saved one in exactly two slots, so `--order-write-group` diffs old against new
