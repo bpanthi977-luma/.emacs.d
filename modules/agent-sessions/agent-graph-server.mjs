@@ -1,0 +1,221 @@
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import crypto from "node:crypto";
+import { fileURLToPath } from "node:url";
+import { GraphStore, ConflictError, httpJson, validTime } from "./agent-graph.mjs";
+
+const ownDir=path.dirname(fileURLToPath(import.meta.url));
+function esc(text) { return String(text).replace(/[&<>"']/g,ch=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[ch]); }
+export function formatGraph(graph) {
+  const lines=[`Agent graph — ${graph.range.at ? `at ${graph.range.at}` : "current"} — ${graph.counts.nodes} nodes, ${graph.counts.edges} relationships`, ""];
+  const roots=graph.roots,visited=new Set();
+  function visit(id,depth) {
+    if(visited.has(id)) return;
+    visited.add(id);
+    const n=graph.nodes[id]; if(!n) return;
+    lines.push(`${"  ".repeat(depth)}${depth?"└─ ":""}${n.label} [${n.status}] ${n.runtime_type} ${n.id}`);
+    const children=Object.values(graph.nodes).filter(c=>c.parent_instance_id===id)
+      .sort((a,b)=>a.first_seen_at.localeCompare(b.first_seen_at));
+    for(const child of children) visit(child.id,depth+1);
+  }
+  for(const root of roots) visit(root,0);
+  for(const id of graph.roots) if(!graph.nodes[id]) lines.push(`orphan reference: ${id}`);
+  for(const n of Object.values(graph.nodes)) if(!visited.has(n.id)) visit(n.id,0);
+  const other=graph.edges.filter(e=>!["child","spawn"].includes(e.kind));
+  if(other.length) lines.push("", "Other relationships:");
+  for(const e of other) lines.push(`  ${e.kind} ${e.from??"?"} → ${e.to??"?"} [${e.status}]${e.subject?` ${e.subject}`:""}`);
+  if(graph.conflicts.length) lines.push("",`Identity conflicts retained as evidence: ${graph.conflicts.length}`);
+  return lines.join("\n")+"\n";
+}
+
+/** The same Executor used in tests and by the Emacs lifecycle bridge. */
+export class GraphServer {
+  constructor(options={}) {
+    this.file=options.file || process.env.AGENT_GRAPH_DB || path.join(os.homedir(),".emacs.d/agent-sessions.db");
+    this.outboxRoot=options.outboxRoot || process.env.AGENT_GRAPH_OUTBOX_ROOT || path.join(os.homedir(),".pi/agent/graph-outbox");
+    this.transport=options.transport || process.env.AGENT_GRAPH_TRANSPORT || path.join(os.homedir(),".pi/agent/graph-transport.json");
+    this.host=options.host || "127.0.0.1";
+    this.port=options.port ?? 38765;
+    this.token=options.token || crypto.randomBytes(32).toString("hex");
+    this.store=new GraphStore({file:this.file,outboxRoot:this.outboxRoot});
+    this.listeners=new Set();this.scanTimer=null;this.watchTimer=null;this.heartbeatTimer=null;
+    this.lastScan={accepted:0,duplicates:0,errors:[]};this.startedAt=new Date().toISOString();
+    this.server=http.createServer((req,res)=>{void this.handle(req,res).catch(error=>{
+      if(res.headersSent || res.destroyed) return;
+      const code=error instanceof ConflictError?409:error.message.includes("Invalid")||error instanceof SyntaxError?400:500;
+      if(error.code==="too_large") return this.respond(res,413,{error:"request too large"});
+      this.respond(res,code,{error:error.message});
+    });});
+    this.store.on("change",()=>this.notify());
+  }
+  url() { return `http://${this.host}:${this.server.address().port}`; }
+  async start() {
+    fs.mkdirSync(this.outboxRoot,{recursive:true,mode:0o700});
+    fs.mkdirSync(path.dirname(this.transport),{recursive:true,mode:0o700});
+    this.lastScan=this.store.scan();
+    this.store.refreshMaterialized();
+    await new Promise((resolve,reject)=>{this.server.once("error",reject);this.server.listen(this.port,this.host,resolve);});
+    this.writeTransport();
+    try {
+      this.watcher=fs.watch(this.outboxRoot,{persistent:false,recursive:true},()=>this.scheduleScan());
+    } catch { /* Polling below is the portable fallback, not the source of truth. */ }
+    this.heartbeatTimer=setInterval(()=>{this.scheduleScan();this.notify();},15000);
+    this.heartbeatTimer.unref();
+    this.watcher?.unref?.();
+    return {transport:this.transport,url:this.url(),...this.lastScan};
+  }
+  writeTransport() {
+    const target=this.transport,temporary=target+"."+process.pid+".tmp";
+    try {fs.chmodSync(path.dirname(target),0o700);} catch {}
+    const data={url:this.url()+"/hook/graph/event",token:this.token,
+      view_url:this.url()+"/graph?token="+encodeURIComponent(this.token),pid:process.pid};
+    fs.writeFileSync(temporary,JSON.stringify(data,null,2)+"\n",{mode:0o600});
+    fs.renameSync(temporary,target);
+    try {fs.chmodSync(target,0o600);} catch {}
+  }
+  async stop() {
+    clearTimeout(this.scanTimer);clearTimeout(this.watchTimer);clearInterval(this.heartbeatTimer);this.watcher?.close();
+    for(const response of this.listeners) response.end();this.listeners.clear();
+    await new Promise(resolve=>this.server.close(resolve));
+    this.store.close();
+  }
+  scheduleScan() {
+    if(this.scanTimer) return;
+    this.scanTimer=setTimeout(()=>{
+      clearTimeout(this.scanTimer);this.scanTimer=null;
+      try { this.lastScan=this.store.scan(); } catch(error) { this.lastScan={accepted:0,duplicates:0,errors:[String(error)]}; }
+      // If a file changed while scan was in flight, refresh the retained tail.
+      if(this.store.scanning) setTimeout(()=>this.scheduleScan(),50).unref();
+    },0);this.scanTimer.unref();
+  }
+  notify() {
+    const content=`event: graph\ndata: ${JSON.stringify({revision:this.store.version})}\n\n`;
+    for(const response of this.listeners) {try{response.write(content);}catch{this.listeners.delete(response);}}
+  }
+  validSecret(given) {
+    const expected=Buffer.from(this.token),actual=Buffer.from(typeof given==="string"?given:"");
+    return expected.length===actual.length && crypto.timingSafeEqual(expected,actual);
+  }
+  secret(request) {
+    const cookie=String(request.headers.cookie||"").split(";").map(part=>part.trim())
+      .find(part=>part.startsWith("agent_graph_session="));
+    const given=request.headers["x-agent-graph-token"] ||
+      (request.headers.authorization?.startsWith("Bearer ")?request.headers.authorization.slice(7):"") ||
+      (cookie?decodeURIComponent(cookie.slice("agent_graph_session=".length)):"");
+    return this.validSecret(given);
+  }
+  headers(extra={}) {
+    return {"Content-Type":"application/json; charset=utf-8","Cache-Control":"no-store",
+      "X-Content-Type-Options":"nosniff",...extra};
+  }
+  respond(response,status,body,headers={}) {response.writeHead(status,this.headers(headers));response.end(JSON.stringify(body));}
+  query(request) {return new URL(request.url,this.url()).searchParams;}
+  async handle(request,response) {
+    const pathname=new URL(request.url,this.url()).pathname;
+    if(pathname==="/graph/health") return this.respond(response,200,{ok:true,schema_version:1,
+      file:this.file,outbox_root:this.outboxRoot});
+    if(pathname==="/favicon.ico") {response.writeHead(204);return response.end();}
+    if(pathname==="/graph/app.js" || pathname==="/graph/app.css") {
+      const file=pathname.endsWith("app.js")?"agent-graph-view.js":"agent-graph-view.css";
+      response.writeHead(200,this.headers({"Content-Type":file.endsWith(".js")?"text/javascript; charset=utf-8":"text/css; charset=utf-8"}));
+      return response.end(fs.readFileSync(path.join(ownDir,file)));
+    }
+    if(pathname==="/graph" || pathname==="/graph/") {
+      // Do not expose the credential in a public HTML response. The one-time
+      // view URL supplies it; the JS immediately removes it and upgrades to
+      // a same-site HttpOnly cookie. Subsequent reloads authenticate by it.
+      if(!this.secret(request) && !this.validSecret(this.query(request).get("token")))
+        return this.respond(response,401,{error:"unauthorized"});
+      if(request.method!=="GET") return this.respond(response,405,{error:"method not allowed"});
+      const html=fs.readFileSync(path.join(ownDir,"agent-graph-view.html"),"utf8")
+        .replace("__GRAPH_TOKEN__",esc(this.token));
+      response.writeHead(200,this.headers({"Content-Type":"text/html; charset=utf-8",
+        "Content-Security-Policy":"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"}));
+      return response.end(html);
+    }
+    if(!this.secret(request)) return this.respond(response,401,{error:"unauthorized"});
+    if(request.method!=="POST" && request.method!=="GET") return this.respond(response,405,{error:"method not allowed"});
+    if(pathname==="/graph/session") {
+      return this.respond(response,200,{ok:true},{"Set-Cookie":
+        `agent_graph_session=${this.token}; Path=/graph; HttpOnly; SameSite=Strict`});
+    }
+    if(pathname==="/hook/graph/event") {
+      if(request.method!=="POST") return this.respond(response,405,{error:"method not allowed"});
+      const body=await httpJson(request);
+      if(!Array.isArray(body.events) || !body.events.length || body.events.length>1000)
+        return this.respond(response,422,{error:"events must contain 1..1000 objects"});
+      if(body.schema_version && body.schema_version!==1) return this.respond(response,422,{error:"unsupported schema_version"});
+      const result=this.store.ingest(body.events);
+      const acknowledgements={};
+      for(const event of body.events) {
+        const id=event?.agent_instance_id;
+        if(typeof id==="string") acknowledgements[id]=this.store.savedAck.get(id)?.up_to_seq||undefined;
+      }
+      return this.respond(response,200,{...result,acknowledgements,up_to_seq:Object.keys(acknowledgements).length===1?Object.values(acknowledgements)[0]:undefined});
+    }
+    if(request.method!=="GET") return this.respond(response,405,{error:"method not allowed"});
+    if(pathname==="/graph/current" || pathname==="/graph/at") {
+      const at=this.query(request).get("at");return this.respond(response,200,this.store.query({at}));
+    }
+    if(pathname==="/graph/text") return this.respond(response,200,{text:formatGraph(this.store.query({at:this.query(request).get("at")}))});
+    if(pathname==="/graph/events") {
+      const q=this.query(request),at=q.get("at"),start=q.get("start"),end=q.get("end");
+      if(at&&!validTime(at) || start&&!validTime(start) || end&&!validTime(end)) return this.respond(response,400,{error:"invalid time"});
+      return this.respond(response,200,{events:this.store.rows({at,start,end,kind:q.get("kind"),
+        agent:q.get("agent"),before:q.get("before")?Number(q.get("before")):null,limit:q.get("limit")||1000})
+        .map(row=>this.store.publicEvent(row))});
+    }
+    if(pathname==="/graph/instances" || pathname==="/graph/edges") {
+      const rows=pathname.endsWith("instances")?this.store.db.prepare("SELECT current_state_json AS data FROM agent_instances ORDER BY first_seen_at").all()
+        :this.store.db.prepare("SELECT state_json AS data FROM graph_edges ORDER BY first_at").all();
+      const kind=this.query(request).get("kind");
+      const data=rows.map(r=>JSON.parse(r.data)).filter(v=>!kind||v.kind===kind);
+      return this.respond(response,200,{data});
+    }
+    if(pathname==="/graph/status") {
+      return this.respond(response,200,{started_at:this.startedAt,pid:process.pid,revision:this.store.version,
+        database:this.file,events:this.store.db.prepare("SELECT count(*) n FROM graph_events").get().n,
+        instances:this.store.db.prepare("SELECT count(*) n FROM agent_instances").get().n,
+        ingest_errors:this.store.db.prepare("SELECT count(*) n FROM graph_ingest_errors").get().n,
+        last_scan:this.lastScan});
+    }
+    if(pathname==="/graph/subscribe") {
+      response.writeHead(200,this.headers({"Content-Type":"text/event-stream","Connection":"keep-alive","X-Accel-Buffering":"no"}));
+      response.write(`event: ready\ndata: ${JSON.stringify({revision:this.store.version})}\n\n`);
+      this.listeners.add(response);
+      const heartbeat=setInterval(()=>{try{response.write(": heartbeat\n\n");}catch{}},15000);
+      request.on("close",()=>{clearInterval(heartbeat);this.listeners.delete(response);response.end();});
+      return;
+    }
+    return this.respond(response,404,{error:"not found"});
+  }
+}
+
+async function existingHealthy(transport,file,outboxRoot) {
+  try {
+    const old=JSON.parse(fs.readFileSync(transport,"utf8"));
+    const base=new URL(old.url).origin;
+    const response=await fetch(base+"/graph/health",{headers:{"X-Agent-Graph-Token":old.token},signal:AbortSignal.timeout(1000)});
+    if(!response.ok) return false;
+    const health=await response.json();
+    return health.file===file && health.outbox_root===outboxRoot;
+  } catch {return false;}
+}
+export async function main(options={}) {
+  const file=options.file || process.env.AGENT_GRAPH_DB || path.join(os.homedir(),".emacs.d/agent-sessions.db");
+  const outboxRoot=options.outboxRoot || process.env.AGENT_GRAPH_OUTBOX_ROOT || path.join(os.homedir(),".pi/agent/graph-outbox");
+  const transport=options.transport || process.env.AGENT_GRAPH_TRANSPORT || path.join(os.homedir(),".pi/agent/graph-transport.json");
+  if(!options.fresh && await existingHealthy(transport,file,outboxRoot)) {
+    process.stdout.write(JSON.stringify({reused:true,transport})+"\n");return null;
+  }
+  const server=new GraphServer(options);
+  const result=await server.start();process.stdout.write(JSON.stringify({reused:false,...result})+"\n");
+  const stop=()=>{void server.stop().finally(()=>process.exit(0));};
+  process.once("SIGTERM",stop);process.once("SIGINT",stop);
+  return server;
+}
+if(process.argv[1]===fileURLToPath(import.meta.url)) {
+  main().catch(error=>{process.stderr.write(String(error)+"\n");process.exitCode=1;});
+}
