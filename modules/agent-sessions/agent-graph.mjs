@@ -1,0 +1,499 @@
+import fs from "node:fs";
+import path from "node:path";
+import os from "node:os";
+import { DatabaseSync } from "node:sqlite";
+import { randomUUID } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { EventEmitter } from "node:events";
+
+export const GRAPH_SCHEMA_VERSION = 1;
+export const EVENT_KINDS = new Set([
+  "agent_started", "agent_resumed", "agent_inferred", "invocation_ended", "invocation_unknown",
+  "turn_started", "turn_ended", "tool_started", "tool_ended", "retry", "heartbeat", "label",
+  "spawn_requested", "spawn_role", "spawn_attempted", "spawn_finished", "child_matched",
+  "wait_started", "wait_ended", "mail_sent", "mail_delivered", "mail_read", "mail_shell_deferred",
+  "event_note",
+]);
+
+export function text(value, fallback = null) {
+  return typeof value === "string" && value.length > 0 ? value : fallback;
+}
+export function validId(value) {
+  return text(value) && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(value) ? value : null;
+}
+export function validTime(value) {
+  if (typeof value === "string" && value.trim()) {
+    if (Number.isFinite(Date.parse(value))) return new Date(value).toISOString();
+  } else if (typeof value === "number" && Number.isFinite(value)) {
+    return new Date(value < 100000000000 ? value * 1000 : value).toISOString();
+  }
+  return null;
+}
+function object(value) {
+  return value && typeof value === "object" && !Array.isArray(value) ? value : {};
+}
+export function validateEnvelope(event) {
+  const value = object(event);
+  const id = validId(value.agent_instance_id);
+  if (value.schema_version !== GRAPH_SCHEMA_VERSION) throw new Error("unsupported schema_version");
+  if (!id) throw new Error("invalid agent_instance_id");
+  if (!Number.isSafeInteger(value.source_seq) || value.source_seq <= 0) throw new Error("invalid source_seq");
+  const occurredAt = validTime(value.occurred_at);
+  if (!occurredAt) throw new Error("invalid occurred_at");
+  if (!EVENT_KINDS.has(value.kind)) throw new Error("unsupported event kind");
+  const eventId = validId(value.event_id);
+  if (!eventId) throw new Error("invalid event_id");
+  if (!value.payload || typeof value.payload !== "object" || Array.isArray(value.payload)) {
+    throw new Error("payload must be an object");
+  }
+  if (value.payload.agent_instance_id && value.payload.agent_instance_id !== id) {
+    throw new Error("payload/envelope identity mismatch");
+  }
+  return { ...value, event_id: eventId, agent_instance_id: id, occurred_at: occurredAt,
+    kind: value.kind, payload: value.payload };
+}
+
+/** Read without silently converting a broken boundary into a valid event. */
+export function readOutbox(file) {
+  let input;
+  try { input = fs.readFileSync(file, "utf8"); } catch (error) { return { events: [], errors: [String(error)] }; }
+  const finalLineComplete = input.endsWith("\n");
+  const lines = input.split("\n");
+  const events = [], errors = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim()) continue;
+    try { events.push(validateEnvelope(JSON.parse(line))); }
+    catch (error) {
+      errors.push({ line: i + 1, error: String(error),
+        incomplete_tail: i === lines.length - 1 && !finalLineComplete });
+    }
+  }
+  events.sort((a, b) => a.source_seq - b.source_seq);
+  return { events, errors };
+}
+export function readAck(directory) {
+  try {
+    const ack = JSON.parse(fs.readFileSync(path.join(directory, "ack.json"), "utf8"));
+    if (Number.isSafeInteger(ack.up_to_seq) && ack.up_to_seq >= 0) return ack.up_to_seq;
+  } catch { /* No checkpoint means the collector is still authoritative. */ }
+  return 0;
+}
+function writeAck(directory, sequence) {
+  if (!directory || sequence <= 0) return;
+  try {
+    fs.mkdirSync(directory, {recursive:true,mode:0o700});
+    const target = path.join(directory, "ack.json");
+    const temporary = path.join(directory, `.ack.${process.pid}.${randomUUID()}.tmp`);
+    try {
+      fs.writeFileSync(temporary, JSON.stringify({up_to_seq:sequence,acknowledged_at:new Date().toISOString()}) + "\n",
+        {mode:0o600});
+      fs.renameSync(temporary, target);
+    } finally { try { fs.unlinkSync(temporary); } catch { /* Already renamed. */ } }
+  } catch { /* The SQL cursor still prevents an unbounded duplicate backlog. */ }
+}
+
+function blankNode(id, event) {
+  return { id, root_trace_id:null, parent_instance_id:null, spawn_id:null,
+    runtime_type:"unknown", label:id.slice(0,10), role:"unknown", status:"unknown",
+    first_seen_at:event.occurred_at, last_event_at:event.occurred_at, heartbeat_at:null,
+    terminal_id:null, session_id:null, cwd:null, process:null, model:null, exit_reason:null,
+    explicit_spawn:false, session_started:false, conflicts:[] };
+}
+function edgeKey(kind,id) { return `${kind}:${id}`; }
+export function projectEvents(events, options = {}) {
+  const at = options.at ? validTime(options.at) : null;
+  if (options.at && !at) throw new Error(`Invalid --at timestamp: ${options.at}`);
+  const reconciling = options.reconcile !== false && !at;
+  const nodes = new Map(), edges = new Map(), spawns = new Map(), messages = new Map();
+  const conflicts = [];
+  const now = options.now || new Date().toISOString();
+  const ordered = events.filter(e => !at || e.occurred_at <= at).map((e, index) => ({e,index}))
+    .sort((a,b) => a.e.occurred_at.localeCompare(b.e.occurred_at) || a.index-b.index);
+  function node(id, event, fields = {}) {
+    if (!validId(id)) id = `invalid-${randomUUID()}`;
+    let n = nodes.get(id);
+    if (!n) { n = blankNode(id,event); nodes.set(id,n); }
+    for (const [key,value] of Object.entries(fields)) {
+      if (value === undefined || value === null) continue;
+      // Identity is first-writer-wins; build up from an actually present absent
+      // field, never let late delivery or a status update claim a new parent.
+      if (["parent_instance_id","root_trace_id","spawn_id","terminal_id","session_id"].includes(key)) {
+        if (n[key] && n[key] !== value) {
+          const problem = {node:id,field:key,kept:n[key],ignored:value,event_id:event.event_id};
+          n.conflicts.push(problem); conflicts.push(problem); continue;
+        }
+      }
+      n[key] = value;
+    }
+    n.last_event_at = n.last_event_at > event.occurred_at ? n.last_event_at : event.occurred_at;
+    n.first_seen_at = n.first_seen_at < event.occurred_at ? n.first_seen_at : event.occurred_at;
+    n.root_trace_id ||= id;
+    return n;
+  }
+  function edge(kind,id,event,fields = {}) {
+    let e = edges.get(edgeKey(kind,id));
+    if (!e) {
+      e = {id,kind,first_at:event.occurred_at,last_at:event.occurred_at,status:"recorded"};
+      edges.set(edgeKey(kind,id),e);
+    }
+    for (const [key,value] of Object.entries(fields)) {
+      if (value === undefined || value === null) continue;
+      if (["from","to","child_instance_id","parent_instance_id","root_trace_id","terminal_id"].includes(key) &&
+          e[key] && e[key] !== value) {
+        conflicts.push({edge:`${kind}:${id}`,field:key,kept:e[key],ignored:value,event_id:event.event_id});
+        continue;
+      }
+      e[key] = value;
+    }
+    e.last_at = e.last_at > event.occurred_at ? e.last_at : event.occurred_at;
+    e.status = ({"spawn_requested":"requested","spawn_attempted":"attempted","spawn_finished":"finished",
+      "mail_sent":"unread","mail_read":"read"})[event.kind] || fields.status || e.status;
+    return e;
+  }
+  function party(value,event) {
+    if (!value || typeof value !== "object") return {kind:"unknown",id:"unknown"};
+    if (validId(value.agent_instance_id)) return {kind:"agent",id:value.agent_instance_id};
+    const terminal = text(value.terminal_id);
+    if (terminal) return {kind:"terminal",id:terminal};
+    if (value.kind && text(value.key)) return {kind:String(value.kind),id:String(value.key)};
+    return {kind:"unknown",id:"unknown"};
+  }
+  for (const {e:event,index} of ordered) {
+    const p = event.payload;
+    const id = event.agent_instance_id;
+    const n = node(id,event, text(p.root_trace_id) ? {root_trace_id:p.root_trace_id} : {});
+    if (["agent_started","agent_resumed","agent_inferred"].includes(event.kind)) {
+      node(id,event,{runtime_type:text(p.runtime_type,"pi"),role:text(p.role,"interactive"),
+        label:text(p.task_label,text(p.label,n.label)),terminal_id:text(p.terminal_id),
+        session_id:text(p.session_id),cwd:text(p.cwd),process:object(p.process),model:object(p.model),
+        parent_instance_id:validId(p.parent_instance_id),spawn_id:text(p.spawn_id),
+        agent_revision:text(p.session_file)} );
+      n.session_started = true;
+      if (event.kind === "agent_resumed") n.resume_count = (n.resume_count || 0) + 1;
+      if (n.status !== "stopped") n.status = "idle";
+    } else if (event.kind === "heartbeat") {
+      n.heartbeat_at = event.occurred_at;
+      if (!["stopped","unknown"].includes(n.status)) n.status ||= "idle";
+    } else if (event.kind === "turn_started") {
+      if (n.status !== "stopped") n.status = "running"; n.turns = (n.turns||0)+1;
+      if (p.model) n.model = object(p.model);
+    } else if (event.kind === "turn_ended") {
+      n.turn_status = text(p.stop_reason) ? String(p.stop_reason) : undefined;
+      if (["error","aborted"].includes(p.stop_reason)) n.status = p.stop_reason;
+      else if (n.status !== "stopped") n.status = "idle";
+    } else if (event.kind === "invocation_ended") {
+      n.status = "stopped"; n.exit_reason = text(p.reason);
+      // Only a second, now-terminated state is terminal. An earlier record
+      // that physically arrives later cannot reopen this node.
+    } else if (event.kind === "invocation_unknown") {
+      n.previous_status ||= n.status; n.status = "unknown"; n.exit_reason = text(p.reason);
+    } else if (event.kind === "label") {
+      n.label = text(p.label,n.label);
+    } else {
+
+      if (["spawn_requested","spawn_role"].includes(event.kind)) {
+        const childId = validId(p.child_instance_id);
+        const spawnId = text(p.spawn_id);
+        if (childId && spawnId) {
+          const child = node(childId,event,{root_trace_id:text(p.root_trace_id)||n.root_trace_id,
+            parent_instance_id: id === childId ? n.parent_instance_id : id,
+            runtime_type:text(p.runtime_type,"pi"),label:text(p.label),
+            spawn_id:spawnId,cwd:text(p.cwd),explicit_spawn:true});
+          if (event.kind === "spawn_requested" && !child.session_started && child.status === "unknown") child.status = "starting";
+          const tail = event.kind === "spawn_role" ? "child" : "spawn";
+          edge(tail,spawnId,event,{from:id,to:childId,parent_instance_id:id,child_instance_id:childId,
+            root_trace_id:text(p.root_trace_id),runtime_type:text(p.runtime_type),
+            spawner:text(p.spawner),tool_call_id:text(p.spawn_tool_call_id)});
+          const state = {id:spawnId,from:id,to:childId,tool_call_id:text(p.spawn_tool_call_id),
+            requested_at:event.occurred_at,status:"requested"};
+          if (!spawns.has(spawnId)) spawns.set(spawnId,state);
+        }
+      } else if (event.kind === "spawn_attempted") {
+        const spawn = spawns.get(text(p.spawn_id));
+        if (spawn) spawn.status = "attempted";
+        if (spawn && spawn.to) {
+          const child = node(spawn.to,event);
+          child.process ||= object(p.process);
+          edge("spawn",spawn.id,event,{});
+        }
+      } else if (event.kind === "spawn_finished") {
+        const spawn = spawns.get(text(p.spawn_id));
+        if (spawn) {
+          spawn.status = "finished"; spawn.exit_code = p.exit_code; spawn.finished_at = event.occurred_at;
+          if (spawn.to) {
+            const child = node(spawn.to,event);
+            if (!child.session_started) child.status = p.error || p.exit_code !== 0 ? "launch_failed" : "unknown";
+          }
+        }
+      } else if (event.kind === "child_matched") {
+        edge("child_inferred",text(p.child_instance_id),event,{from:id,to:text(p.child_instance_id),
+          evidence:"process-ancestry"});
+      } else if (["wait_started","wait_ended"].includes(event.kind)) {
+        edge("supervision",text(p.wait_id||p.target_instance_id),event,{from:id,
+          to:text(p.target_instance_id),status:event.kind === "wait_started" ? "waiting" : "returned",
+          target_descriptor:object(p.target)});
+      } else if (["mail_sent","mail_delivered","mail_read","mail_shell_deferred"].includes(event.kind)) {
+        const messageId = text(p.message_id);
+        if (messageId) {
+          const from = party(p.from,event), to = party(p.to,event);
+          let message = messages.get(messageId);
+          if (!message) message = {id:messageId,from,to,subject:text(p.subject),
+            first_event_at:event.occurred_at,status:"unknown"};
+          if (message.status === "unknown") {
+            if (from.kind === "agent") message.from = from;
+            if (to.kind === "agent") message.to = to;
+            if (message.status === "unknown" || !message.subject) message.subject = text(p.subject,message.subject);
+          }
+          message.status = event.kind === "mail_read" ? "read" :
+            event.kind === "mail_delivered" ? "delivered" :
+            event.kind === "mail_shell_deferred" ? "deferred" :
+            event.kind === "mail_sent" && message.status === "unknown" ? "unread" : message.status;
+          const mEdge = edge("message",messageId,event,{from:from.id,to:to.id,
+            from_kind:from.kind,to_kind:to.kind,subject:text(p.subject),message_type:text(p.message_type),
+            status:message.status});
+          mEdge.status = message.status;
+          messages.set(messageId,message);
+        }
+      } else if (["tool_started","tool_ended","retry"].includes(event.kind)) {
+        // Counts only. Commands, prompt bodies and token deltas do not belong
+        // in identity/journal rows or graph payloads.
+        if (event.kind === "tool_started") n.tool_calls = (n.tool_calls||0)+1;
+        if (event.kind === "retry") n.retries = (n.retries||0)+1;
+      }
+    }
+  }
+  for (const n of nodes.values()) {
+    if (at && n.heartbeat_at && n.heartbeat_at > at) n.heartbeat_at = null;
+    if (reconciling && ["idle","running","error","aborted"].includes(n.status)) {
+      const pid = n.process?.pid;
+      const host = n.process?.hostname;
+      const start = n.process?.start_time;
+      if (host === os.hostname() && Number.isInteger(pid) && pid > 0 && typeof start === "string") {
+        const result = spawnSync("ps",["-o","lstart=","-p",String(pid)],{encoding:"utf8",timeout:1000});
+        if (result.status === 0 && result.stdout.trim() !== start.trim()) {
+          n.previous_status=n.status; n.status="disconnected"; n.liveness_evidence="pid_start_mismatch";
+        } else n.liveness_evidence = result.status === 0 ? "pid_start_match" : "process_unavailable";
+      }
+      const heartbeat = n.heartbeat_at || n.process?.observed_at || n.last_event_at;
+      if (Date.parse(now)-Date.parse(heartbeat) > 120000 && n.liveness_evidence !== "pid_start_match") {
+        n.previous_status=n.status; n.status="stale";
+      }
+    }
+  }
+  for (const n of nodes.values()) if (n.parent_instance_id === n.id) {
+    // Preserve the self-reference as raw evidence/conflict but prevent it from
+    // turning every downstream traversal into a recursive tree cycle.
+    conflicts.push({node:n.id,field:"parent_instance_id",self_reference:true});
+  }
+  const roots = [...nodes.values()].filter(n => !n.parent_instance_id ||
+    n.parent_instance_id===n.id || !nodes.has(n.parent_instance_id)).map(n=>n.id).sort();
+  const selected = ordered.map(({e,index}) => ({id:e.event_id,kind:e.kind,
+    agent_instance_id:e.agent_instance_id,source_seq:e.source_seq,occurred_at:e.occurred_at,
+    recorded_at:e.recorded_at,payload:e.payload,journal_index:index}));
+  const range = {earliest:selected[0]?.occurred_at||null,latest:selected.at(-1)?.occurred_at||null,
+    at,now,is_historical:Boolean(at)};
+  return {schema_version:GRAPH_SCHEMA_VERSION,range,nodes:Object.fromEntries([...nodes.values()].map(n=>[n.id,n])),
+    edges:[...edges.values()].sort((a,b)=>a.first_at.localeCompare(b.first_at)||a.id.localeCompare(b.id)),
+    roots,spawns:[...spawns.values()],messages:[...messages.values()],events:selected,
+    conflicts,counts:{nodes:nodes.size,edges:edges.size,events:selected.length}};
+}
+
+export const GRAPH_TABLES = [
+  `CREATE TABLE IF NOT EXISTS graph_events (
+       sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+       event_id TEXT NOT NULL UNIQUE,
+       agent_instance_id TEXT NOT NULL,
+       source_seq INTEGER NOT NULL,
+       schema_version INTEGER NOT NULL,
+       kind TEXT NOT NULL,
+       occurred_at TEXT NOT NULL,
+       recorded_at TEXT NOT NULL,
+       payload_json TEXT NOT NULL,
+       UNIQUE(agent_instance_id, source_seq))`,
+  `CREATE INDEX IF NOT EXISTS graph_journal_time ON graph_events(occurred_at, sequence)`,
+  `CREATE INDEX IF NOT EXISTS graph_journal_agent ON graph_events(agent_instance_id, source_seq)`,
+  `CREATE TABLE IF NOT EXISTS graph_outbox_acks (
+       agent_instance_id TEXT PRIMARY KEY,
+       up_to_seq INTEGER NOT NULL,
+       acknowledged_at TEXT NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS agent_instances (
+       agent_instance_id TEXT PRIMARY KEY,
+       root_trace_id TEXT NOT NULL,
+       parent_instance_id TEXT,
+       runtime_type TEXT,
+       label TEXT,
+       current_state_json TEXT NOT NULL,
+       first_seen_at TEXT NOT NULL,
+       last_event_at TEXT NOT NULL)`,
+  `CREATE INDEX IF NOT EXISTS agent_instance_trace ON agent_instances(root_trace_id,first_seen_at)`,
+  `CREATE TABLE IF NOT EXISTS graph_edges (
+       edge_kind TEXT NOT NULL,
+       edge_id TEXT NOT NULL,
+       first_at TEXT NOT NULL,
+       last_at TEXT NOT NULL,
+       state_json TEXT NOT NULL,
+       PRIMARY KEY(edge_kind,edge_id))`,
+  `CREATE INDEX IF NOT EXISTS graph_edge_time ON graph_edges(edge_kind,first_at)`,
+  `CREATE TABLE IF NOT EXISTS graph_ingest_errors (
+       id INTEGER PRIMARY KEY AUTOINCREMENT,
+       file_path TEXT NOT NULL, line_number INTEGER, error TEXT NOT NULL,
+       observed_at TEXT NOT NULL, UNIQUE(file_path,line_number,error))`,
+];
+export class ConflictError extends Error {}
+
+export class GraphStore extends EventEmitter {
+  constructor({file,outboxRoot,rootDir,directory}) {
+    super();
+    this.file = file;
+    this.outboxRoot = outboxRoot || process.env.AGENT_GRAPH_OUTBOX_ROOT ||
+      path.join(os.homedir(),".pi/agent/graph-outbox");
+    this.rootDir = rootDir || directory || path.dirname(file);
+    this.db = new DatabaseSync(file);
+    this.db.exec(`PRAGMA journal_mode=WAL;PRAGMA busy_timeout=5000;${GRAPH_TABLES.join(";")};`);
+    this.insert = this.db.prepare(`INSERT INTO graph_events
+      (event_id,agent_instance_id,source_seq,schema_version,kind,occurred_at,recorded_at,payload_json)
+      VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(agent_instance_id,source_seq) DO NOTHING`);
+    this.compare = this.db.prepare(`SELECT event_id,source_seq,schema_version,kind,occurred_at,payload_json
+      FROM graph_events WHERE agent_instance_id=? AND source_seq=?`);
+    this.ack = this.db.prepare(`INSERT INTO graph_outbox_acks VALUES(?,?,?)
+      ON CONFLICT(agent_instance_id) DO UPDATE SET up_to_seq=MAX(up_to_seq,excluded.up_to_seq),
+      acknowledged_at=excluded.acknowledged_at`);
+    this.savedAck = this.db.prepare("SELECT up_to_seq FROM graph_outbox_acks WHERE agent_instance_id=?");
+    this.scanning = false;
+    this.version = 0;
+  }
+  close() { this.db.close(); this.removeAllListeners(); }
+  ingest(events,{directory} = {}) {
+    const ordered = [...events].sort((a,b)=>a.agent_instance_id.localeCompare(b.agent_instance_id)||a.source_seq-b.source_seq);
+    let accepted=0,duplicates=0;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const candidate of ordered) {
+        const event=validateEnvelope(candidate), before = this.compare.get(event.agent_instance_id,event.source_seq);
+        if (before) {
+          const expected = {event_id:event.event_id,source_seq:event.source_seq,
+            schema_version:event.schema_version,kind:event.kind,occurred_at:event.occurred_at,
+            payload_json:JSON.stringify(event.payload)};
+          if (Object.keys(expected).some(key=>before[key]!==expected[key])) {
+            throw new ConflictError(`Conflicting event at ${event.agent_instance_id}/${event.source_seq}`);
+          }
+          duplicates++;
+        } else {
+          const time = new Date().toISOString();
+          this.insert.run(event.event_id,event.agent_instance_id,event.source_seq,event.schema_version,
+            event.kind,event.occurred_at,time,JSON.stringify(event.payload));
+          accepted++;
+        }
+      }
+      const byId = new Map();
+      for (const event of ordered) {
+        const high = Math.max(byId.get(event.agent_instance_id)||0,event.source_seq);
+        byId.set(event.agent_instance_id,high);
+      }
+      const stamp = new Date().toISOString();
+      for (const [id,seq] of byId) this.ack.run(id,seq,stamp);
+      this.refreshMaterialized([]);
+      this.db.exec("COMMIT");
+    } catch(error) { this.db.exec("ROLLBACK"); throw error; }
+    for (const [id,seq] of this.savedSequences(ordered)) {
+      if (directory && readAck(directory)<seq) writeAck(directory,seq);
+    }
+    if (accepted) {
+      this.version++;
+      this.emit("change",this.query(),{accepted,duplicates});
+    }
+    return {accepted,duplicates};
+  }
+  savedSequences(events) {
+    const result=new Map();
+    for(const e of events) result.set(e.agent_instance_id,Math.max(result.get(e.agent_instance_id)||0,e.source_seq));
+    return result;
+  }
+  scan() {
+    if (this.scanning) return {accepted:0,duplicates:0,skipped:"already-running",errors:[]};
+    let entries=[];
+    try { entries = fs.existsSync(this.outboxRoot) ?
+      fs.readdirSync(this.outboxRoot,{withFileTypes:true}).filter(d=>d.isDirectory()&&validId(d.name)) : []; }
+    catch(error) { return {accepted:0,duplicates:0,errors:[String(error)]}; }
+    let accepted=0,duplicates=0;
+    const errors=[];
+    this.scanning=true;
+    try {
+      for (const entry of entries) {
+        const directory=path.join(this.outboxRoot,entry.name), pending=[];
+        const saved=this.savedAck.get(entry.name)?.up_to_seq||0;
+        const acknowledged=Math.max(saved,readAck(directory));
+        const input = readOutbox(path.join(directory,"events.jsonl"));
+        for(const issue of input.errors) {
+          const reason = `${entry.name}:${issue.line ?? "file"} ${issue.error}`;
+          errors.push(reason);
+          // A torn tail is benign: it is retained and reconsidered on every
+          // scan. Any other bad line is retained too, surfaced, never fixed.
+          if (!issue.incomplete_tail) this.db.prepare(`INSERT INTO graph_ingest_errors
+            (file_path,line_number,error,observed_at) VALUES(?,?,?,?)
+            ON CONFLICT(file_path,line_number,error) DO NOTHING`)
+            .run(path.join(directory,"events.jsonl"),issue.line,String(issue.error),new Date().toISOString());
+        }
+        for(const event of input.events) if(event.source_seq>acknowledged) pending.push(event);
+        if(pending.length) {
+          // This single transaction writes events, idempotent SQL checkpoints,
+          // and their materialized graph view. No independent second commit.
+          const result=this.ingest(pending,{directory}); accepted+=result.accepted; duplicates+=result.duplicates;
+        }
+      }
+    } finally { this.scanning=false; }
+    return {accepted,duplicates,errors};
+  }
+  refreshMaterialized(events=undefined) {
+    const ownTransaction=events===undefined;
+    if(ownTransaction) this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const rows = events || this.rows({limit:10000000});
+      const projection = projectEvents(rows.map(row=>this.publicEvent(row)),{reconcile:false});
+      this.db.exec("DELETE FROM agent_instances;DELETE FROM graph_edges;");
+      for(const node of Object.values(projection.nodes)) {
+        this.db.prepare(`INSERT INTO agent_instances VALUES(?,?,?,?,?,?,?,?)`).run(
+          node.id,node.root_trace_id,node.parent_instance_id,node.runtime_type,node.label,
+          JSON.stringify(node),node.first_seen_at,node.last_event_at);
+      }
+      for(const edge of projection.edges) this.db.prepare("INSERT INTO graph_edges VALUES(?,?,?,?,?)")
+        .run(edge.kind,edge.id,edge.first_at,edge.last_at,JSON.stringify(edge));
+      if(ownTransaction) this.db.exec("COMMIT");
+    } catch(error) { if(ownTransaction) this.db.exec("ROLLBACK"); throw error; }
+  }
+  publicEvent(row) {
+    return {event_id:row.event_id,agent_instance_id:row.agent_instance_id,source_seq:row.source_seq,
+      schema_version:row.schema_version,kind:row.kind,occurred_at:row.occurred_at,
+      recorded_at:row.recorded_at,payload:JSON.parse(row.payload_json)};
+  }
+  rows({at,start,end,kind,agent,root,limit=1000,before=null}={}) {
+    const clauses=[],params=[];
+    if(at) {const time=validTime(at);if(!time)throw new Error("Invalid at timestamp");clauses.push("occurred_at<=?");params.push(time);}
+    if(start) {clauses.push("occurred_at>=?");params.push(validTime(start));params[params.length-1] ||= start;}
+    if(end) {clauses.push("occurred_at<=?");params.push(validTime(end) || end);}
+    if(kind) {clauses.push("kind=?");params.push(kind);}
+    if(agent) {clauses.push("agent_instance_id=?");params.push(agent);}
+    if(root) {clauses.push("agent_instance_id IN (SELECT agent_instance_id FROM agent_instances WHERE root_trace_id=?)");params.push(root);}
+    if(before) {clauses.push("sequence<?");params.push(before);}
+    clauses.push("1=1");
+    return this.db.prepare(`SELECT * FROM graph_events WHERE ${clauses.join(" AND ")}
+      ORDER BY occurred_at,sequence LIMIT ?`).all(...params,Math.min(Math.max(Number(limit)||1000,1),10000000));
+  }
+  query(options={}) {
+    if(options.at && !validTime(options.at)) throw new Error(`Invalid at: ${options.at}`);
+    const rows=this.rows({at:options.at,kind:options.kind,agent:options.agent,limit:options.limit||10000000});
+    return projectEvents(rows.map(row=>this.publicEvent(row)),{at:options.at,reconcile:options.reconcile});
+  }
+}
+
+/** A small read-only, token-protected HTTP view of the collector. */
+export async function httpJson(request,limit=2_000_000) {
+  let body=""; request.setEncoding("utf8");
+  for await(const chunk of request) {
+    body+=chunk;
+    if(body.length>limit) {const error=new Error("request too large");error.code="too_large";throw error;}
+  }
+  if(!body) return {};
+  return JSON.parse(body);
+}
