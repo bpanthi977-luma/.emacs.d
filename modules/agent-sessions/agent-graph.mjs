@@ -80,7 +80,7 @@ export function readAck(directory) {
   return 0;
 }
 function writeAck(directory, sequence) {
-  if (!directory || sequence <= 0) return;
+  if (!directory || sequence < 0) return;
   try {
     fs.mkdirSync(directory, {recursive:true,mode:0o700});
     const target = path.join(directory, "ack.json");
@@ -109,7 +109,9 @@ export function projectEvents(events, options = {}) {
   const conflicts = [];
   const now = options.now || new Date().toISOString();
   const ordered = events.filter(e => !at || e.occurred_at <= at).map((e, index) => ({e,index}))
-    .sort((a,b) => a.e.occurred_at.localeCompare(b.e.occurred_at) || a.index-b.index);
+    .sort((a,b) => a.e.occurred_at.localeCompare(b.e.occurred_at) ||
+      (a.e.agent_instance_id===b.e.agent_instance_id ? a.e.source_seq-b.e.source_seq : 0) ||
+      a.e.agent_instance_id.localeCompare(b.e.agent_instance_id) || a.index-b.index);
   function node(id, event, fields = {}) {
     if (!validId(id)) id = `invalid-${randomUUID()}`;
     let n = nodes.get(id);
@@ -214,6 +216,7 @@ export function projectEvents(events, options = {}) {
         if (spawn) spawn.status = "attempted";
         if (spawn && spawn.to) {
           const child = node(spawn.to,event);
+          node(spawn.to,event,{terminal_id:text(p.terminal_id)});
           child.process ||= object(p.process);
           edge("spawn",spawn.id,event,{});
         }
@@ -265,6 +268,11 @@ export function projectEvents(events, options = {}) {
   }
   for (const n of nodes.values()) {
     if (at && n.heartbeat_at && n.heartbeat_at > at) n.heartbeat_at = null;
+    if (reconciling && n.status==="starting" && !n.session_started) {
+      if(Date.parse(now)-Date.parse(n.first_seen_at)>120000) {
+        n.previous_status=n.status;n.status="stale";n.liveness_evidence="launch_observation_stale";
+      }
+    }
     if (reconciling && ["idle","running","error","aborted"].includes(n.status)) {
       const pid = n.process?.pid;
       const host = n.process?.hostname;
@@ -291,7 +299,8 @@ export function projectEvents(events, options = {}) {
   const selected = ordered.map(({e,index}) => ({id:e.event_id,kind:e.kind,
     agent_instance_id:e.agent_instance_id,source_seq:e.source_seq,occurred_at:e.occurred_at,
     recorded_at:e.recorded_at,payload:e.payload,journal_index:index}));
-  const range = {earliest:selected[0]?.occurred_at||null,latest:selected.at(-1)?.occurred_at||null,
+  const range = {earliest:selected.length?selected.map(e=>e.occurred_at).sort()[0]:null,
+    latest:selected.length?selected.map(e=>e.occurred_at).sort().at(-1):null,
     at,now,is_historical:Boolean(at)};
   return {schema_version:GRAPH_SCHEMA_VERSION,range,nodes:Object.fromEntries([...nodes.values()].map(n=>[n.id,n])),
     edges:[...edges.values()].sort((a,b)=>a.first_at.localeCompare(b.first_at)||a.id.localeCompare(b.id)),
@@ -340,7 +349,12 @@ export const GRAPH_TABLES = [
        file_path TEXT NOT NULL, line_number INTEGER, error TEXT NOT NULL,
        observed_at TEXT NOT NULL, UNIQUE(file_path,line_number,error))`,
 ];
-export class ConflictError extends Error {}
+export class ConflictError extends Error {
+  constructor(id,sourceSeq) {
+    super(`Conflicting event at ${id}/${sourceSeq}`);
+    this.agent_instance_id=id;this.source_seq=sourceSeq;
+  }
+}
 
 export class GraphStore extends EventEmitter {
   constructor({file,outboxRoot,rootDir,directory}) {
@@ -360,11 +374,27 @@ export class GraphStore extends EventEmitter {
       ON CONFLICT(agent_instance_id) DO UPDATE SET up_to_seq=MAX(up_to_seq,excluded.up_to_seq),
       acknowledged_at=excluded.acknowledged_at`);
     this.savedAck = this.db.prepare("SELECT up_to_seq FROM graph_outbox_acks WHERE agent_instance_id=?");
+    // Older drafts accidentally used a maximum, not a prefix. Repair it
+    // before accepting input so a forward pointer hides no retained event.
+    for(const row of this.db.prepare("SELECT agent_instance_id FROM graph_outbox_acks").all()) {
+      const prefix=this.durablePrefix(row.agent_instance_id,0);
+      this.db.prepare("UPDATE graph_outbox_acks SET up_to_seq=? WHERE agent_instance_id=?")
+        .run(prefix,row.agent_instance_id);
+    }
     this.scanning = false;
     this.version = 0;
   }
   close() { this.db.close(); this.removeAllListeners(); }
-  ingest(events,{directory} = {}) {
+  durablePrefix(id,saved = this.savedAck.get(id)?.up_to_seq||0) {
+    // The SQL checkpoint is already within this transaction. Advance by one
+    // while the expected source_seq exists; holes provision no acknowledgement.
+    const rows=this.db.prepare(`SELECT source_seq FROM graph_events
+      WHERE agent_instance_id=? AND source_seq>? ORDER BY source_seq`).all(id,saved);
+    let prefix=saved;
+    for(const row of rows) {if(row.source_seq!==prefix+1)break;prefix++;}
+    return prefix;
+  }
+  ingest(events,{directory,directories} = {}) {
     const ordered = [...events].sort((a,b)=>a.agent_instance_id.localeCompare(b.agent_instance_id)||a.source_seq-b.source_seq);
     let accepted=0,duplicates=0;
     this.db.exec("BEGIN IMMEDIATE");
@@ -376,7 +406,7 @@ export class GraphStore extends EventEmitter {
             schema_version:event.schema_version,kind:event.kind,occurred_at:event.occurred_at,
             payload_json:JSON.stringify(event.payload)};
           if (Object.keys(expected).some(key=>before[key]!==expected[key])) {
-            throw new ConflictError(`Conflicting event at ${event.agent_instance_id}/${event.source_seq}`);
+            throw new ConflictError(event.agent_instance_id,event.source_seq);
           }
           duplicates++;
         } else {
@@ -392,12 +422,17 @@ export class GraphStore extends EventEmitter {
         byId.set(event.agent_instance_id,high);
       }
       const stamp = new Date().toISOString();
-      for (const [id,seq] of byId) this.ack.run(id,seq,stamp);
-      this.refreshMaterialized([]);
+      for (const [id] of byId) this.ack.run(id,this.durablePrefix(id),stamp);
+      // Transaction ownership is separate from which rows to project.
+      // Materialize the FULL journal inside this existing transaction.
+      this.refreshMaterialized(null,true);
       this.db.exec("COMMIT");
     } catch(error) { this.db.exec("ROLLBACK"); throw error; }
-    for (const [id,seq] of this.savedSequences(ordered)) {
-      if (directory && readAck(directory)<seq) writeAck(directory,seq);
+    for (const [id] of this.savedSequences(ordered)) {
+      const prefix=this.savedAck.get(id)?.up_to_seq||0;
+      const target=directories?.get(id)||directory;
+      if (target && (!fs.existsSync(path.join(target,"ack.json")) ||
+          readAck(target)!==prefix)) writeAck(target,prefix);
     }
     if (accepted) {
       this.version++;
@@ -416,40 +451,77 @@ export class GraphStore extends EventEmitter {
     try { entries = fs.existsSync(this.outboxRoot) ?
       fs.readdirSync(this.outboxRoot,{withFileTypes:true}).filter(d=>d.isDirectory()&&validId(d.name)) : []; }
     catch(error) { return {accepted:0,duplicates:0,errors:[String(error)]}; }
-    let accepted=0,duplicates=0;
-    const errors=[];
+    let accepted=0,duplicates=0,pending=[];
+    const errors=[],directories=new Map();
     this.scanning=true;
     try {
       for (const entry of entries) {
-        const directory=path.join(this.outboxRoot,entry.name), pending=[];
+        const directory=path.join(this.outboxRoot,entry.name);
         const saved=this.savedAck.get(entry.name)?.up_to_seq||0;
-        const acknowledged=Math.max(saved,readAck(directory));
+        // ack.json is not database-scoped. Only this DB's contiguous durable
+        // prefix can skip any event retained in an outbox. Directory read
+        // order carries no causality; replay derives roots and children.
         const input = readOutbox(path.join(directory,"events.jsonl"));
         for(const issue of input.errors) {
           const reason = `${entry.name}:${issue.line ?? "file"} ${issue.error}`;
           errors.push(reason);
-          // A torn tail is benign: it is retained and reconsidered on every
-          // scan. Any other bad line is retained too, surfaced, never fixed.
-          if (!issue.incomplete_tail) this.db.prepare(`INSERT INTO graph_ingest_errors
-            (file_path,line_number,error,observed_at) VALUES(?,?,?,?)
-            ON CONFLICT(file_path,line_number,error) DO NOTHING`)
-            .run(path.join(directory,"events.jsonl"),issue.line,String(issue.error),new Date().toISOString());
+          if (!issue.incomplete_tail) {
+            this.recordScanError(path.join(directory,"events.jsonl"),issue.line,String(issue.error));
+          }
         }
-        for(const event of input.events) if(event.source_seq>acknowledged) pending.push(event);
-        if(pending.length) {
-          // This single transaction writes events, idempotent SQL checkpoints,
-          // and their materialized graph view. No independent second commit.
-          const result=this.ingest(pending,{directory}); accepted+=result.accepted; duplicates+=result.duplicates;
-        }
+        directories.set(entry.name,directory);
+        const own=input.events.filter(event=>event.source_seq>saved);
+        pending.push(...own);
+      }
+      const group=new Map();
+      for(const event of pending) {
+        if(!group.has(event.agent_instance_id))group.set(event.agent_instance_id,[]);
+        group.get(event.agent_instance_id).push(event);
+      }
+      const batches=[...group.values()];
+      // One recovery transaction replaces hundreds of full rebuilds. The
+      // conflict-aware path also retains a diagnostic sole bad duplicate.
+      if(batches.length) {
+        const result=this.ingestMany(batches,directories);
+        accepted=result.accepted;duplicates=result.duplicates;errors.push(...result.errors);
       }
     } finally { this.scanning=false; }
     return {accepted,duplicates,errors};
   }
-  refreshMaterialized(events=undefined) {
-    const ownTransaction=events===undefined;
+  recordScanError(file,line,error) {
+    this.db.prepare(`INSERT INTO graph_ingest_errors
+      (file_path,line_number,error,observed_at) VALUES(?,?,?,?)
+      ON CONFLICT(file_path,line_number,error) DO NOTHING`)
+      .run(file,line ?? 0,error,new Date().toISOString());
+  }
+  ingestMany(batches,directories) {
+    // The standard transactional operation consumes each batch in one window;
+    // the caller's grouping does not weaken uniqueness, checkpoint or lineage
+    // rules. Conflict quarantine is the same without additional wizardry.
+    let accepted=0,duplicates=0;const errors=[];
+    try {
+      const result=this.ingest(batches.flat(),{directories});
+      return {accepted:result.accepted,duplicates:result.duplicates,errors};
+    } catch(error) {
+      if(!(error instanceof ConflictError))throw error;
+      const id=error.agent_instance_id;
+      const reason=`${id}: ingestion failed: ${String(error)}`;errors.push(reason);
+      const dir=directories.get(id);if(dir)this.recordScanError(path.join(dir,"events.jsonl"),error.source_seq||0,reason);
+      const remaining=batches.filter(batch=>batch[0].agent_instance_id!==id);
+      if(remaining.length) {
+        const result=this.ingestMany(remaining,directories);
+        accepted=result.accepted;duplicates=result.duplicates;errors.push(...result.errors);
+      }
+    }
+    return {accepted,duplicates,errors};
+  }
+  refreshMaterialized(events=undefined,insideTransaction=false) {
+    const ownTransaction=!insideTransaction && events===undefined;
     if(ownTransaction) this.db.exec("BEGIN IMMEDIATE");
     try {
-      const rows = events || this.rows({limit:10000000});
+      // null means load the journal inside the caller's transaction, not no
+      // events. Only an explicitly supplied empty array means project zero.
+      const rows = events==null ? this.rows({limit:10000000}) : events;
       const projection = projectEvents(rows.map(row=>this.publicEvent(row)),{reconcile:false});
       this.db.exec("DELETE FROM agent_instances;DELETE FROM graph_edges;");
       for(const node of Object.values(projection.nodes)) {
