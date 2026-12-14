@@ -90,6 +90,7 @@ export class GraphJournal {
   private pumpRequested = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private publishEnabled: boolean;
+  private publishError: string | null = null;
 
   constructor(options: JournalOptions) {
     this.identity = options.identity;
@@ -206,8 +207,9 @@ export class GraphJournal {
         const batch = events.slice(start, start + 100);
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), 2000);
+        let response: Response;
         try {
-          const response = await fetch(endpoint.url, {
+          response = await fetch(endpoint.url, {
             method: "POST",
             headers: { "Content-Type": "application/json", "X-Agent-Graph-Token": endpoint.token },
             body: JSON.stringify({ schema_version: GRAPH_SCHEMA_VERSION, events: batch }),
@@ -215,11 +217,22 @@ export class GraphJournal {
           });
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
         } finally { clearTimeout(timer); }
-        acknowledged = batch[batch.length - 1].source_seq;
+        const responseData = await response.json().catch(() => ({}));
+        const finalSequence = batch[batch.length - 1].source_seq;
+        const remotePrefix = responseData.acknowledgements?.[this.identity.agent_instance_id];
+        const remote = Number.isSafeInteger(responseData.up_to_seq) ? responseData.up_to_seq : remotePrefix;
+        const next = Number.isSafeInteger(remote) ? Math.min(finalSequence, remote) : finalSequence;
+        // Partial batches can contain sequences after a missing durable prefix.
+        // Do not acknowledge a higher sequence than the collector can prove.
+        if (next <= acknowledged) break;
+        acknowledged = next;
         // Atomic replacement means a reader never observes a half-written ack.
         atomicJson(this.ackFile, { up_to_seq: acknowledged, acknowledged_at: new Date().toISOString() });
       }
-    } catch {
+    } catch (error) {
+      // Non-model diagnostics only; errors never become a UI notification or
+      // conversation message. They are inspectable by producer tests/support.
+      this.publishError = error instanceof Error ? (error.stack || error.message) : String(error);
       // A failure leaves the next event unacknowledged. Retry with a single
       // timer so no pending N² retry loop accumulates when all agents are down.
       this.schedulePump(2000);
@@ -233,21 +246,26 @@ export class GraphJournal {
   }
 }
 
+interface ActiveWait {
+  journal: GraphJournal;
+  payload: Record<string, unknown>;
+}
+
 let currentJournal: GraphJournal | null = null;
+const activeWaits = new Map<string, ActiveWait>();
 let cancelledShutdown = false;
 let invocationEnded = false;
 
 export function activeGraphJournal(): GraphJournal | null { return currentJournal; }
 
-function initialIdentity(): GraphIdentity {
+function initialIdentity(reason: string): GraphIdentity {
   const assigned = nonEmpty(process.env.AGENT_GRAPH_ASSIGNED_BY_SPAWNER);
   const inheritedId = nonEmpty(process.env.AGENT_GRAPH_INSTANCE_ID);
-  const owner = nonEmpty(process.env.AGENT_GRAPH_OWNER_PID);
-  // An explicitly assigned id authenticates a child prepared by subagent or
-  // emacs-agent. Otherwise a value merely inherited through an arbitrary shell
-  // must not collapse two independent Pi processes into one invocation.
-  const reusable = inheritedId && (assigned ||
-    owner === String(process.pid));
+  // Only a launcher may explicitly reuse a prepared identity. Any ordinary
+  // start/reload/new/resume/fork gets a new invocation: otherwise old child
+  // callbacks and a fresh session writer could allocate the same source_seq.
+  // `reason' remains event metadata; it must not authorize identity reuse.
+  const reusable = inheritedId && assigned;
   if (reusable) {
     return {
       root_trace_id: nonEmpty(process.env.AGENT_GRAPH_ROOT_TRACE_ID) || randomUUID(),
@@ -278,13 +296,36 @@ function modelRef(ctx: any): unknown {
     reasoning: model.reasoning } : undefined;
 }
 
+function waitDescriptor(event: any): Record<string, unknown> | null {
+  const args = event.args && typeof event.args === "object" && !Array.isArray(event.args)
+    ? event.args : null;
+  if (event.toolName === "wait_for_agent") {
+    const target = nonEmpty(args?.target_instance_id);
+    return target ? { target_instance_id: target.slice(0, 128) }
+      : { target: { tool: "wait_for_agent", operation: "wait" } };
+  }
+  if (event.toolName !== "bash" || typeof args?.command !== "string") return null;
+  // Recognize command positions only. Never retain the shell command, its
+  // arguments, a message body, or a target inferred from those arguments.
+  const match = /(?:^|&&|\|\||[;|\n])\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S+\s+)*(?:command\s+)?(?:\S*\/)?emacs-agent\s+(wait|send-and-wait)(?=\s|$)/.exec(args.command);
+  return match ? { target: { command: "emacs-agent", operation: match[1] } } : null;
+}
+
+// Ordinary tool calls otherwise add two journal writes apiece. Opt in with
+// AGENT_GRAPH_TOOL_TRACE=1 for debugging; even then only bounded identifiers
+// and the error bit are recorded, never args, prompts, or outputs. Wait
+// detection below is independent of this switch.
+function toolTraceEnabled(): boolean {
+  return process.env.AGENT_GRAPH_TOOL_TRACE === "1";
+}
+
 function beginInvocation(event: any, ctx: any): void {
   cancelledShutdown = false;
   invocationEnded = false;
   const old = currentJournal;
   currentJournal = null;
   if (old) old.record("invocation_unknown", { reason: "session_replaced" });
-  const identity = initialIdentity();
+  const identity = initialIdentity(event.reason);
   const journal = new GraphJournal({ identity });
   currentJournal = journal;
   publishIdentity(identity);
@@ -318,12 +359,18 @@ export function prepareSubagent(
   };
   if (!parent) throw new Error("The agent graph has no active invocation");
   const requested = parent.record("spawn_requested", {
-    ...identity, child_instance_id: id, spawner: "pi-subagent", runtime_type: "pi",
+    root_trace_id: identity.root_trace_id,
+    parent_instance_id: parent.identity.agent_instance_id,
+    spawn_id: spawnId, spawn_tool_call_id: toolCallId,
+    child_instance_id: id, spawner: "pi-subagent", runtime_type: "pi",
     label: agent, task_preview: task.slice(0, 200), cwd,
   });
   if (!requested) throw new Error("Could not durably record the subagent spawn");
   parent.record("spawn_role", {
-    ...identity, child_instance_id: id, spawner: "pi-subagent", runtime_type: "pi",
+    root_trace_id: identity.root_trace_id,
+    parent_instance_id: parent.identity.agent_instance_id,
+    spawn_id: spawnId, spawn_tool_call_id: toolCallId,
+    child_instance_id: id, spawner: "pi-subagent", runtime_type: "pi",
     relation: "child", label: agent, cwd,
   }, false);
   const env = { ...baseEnv,
@@ -369,15 +416,29 @@ export default function agentGraphPi(pi: any): void {
     });
   });
   pi.on("tool_execution_start", (event: any, _ctx: any) => {
-    currentJournal?.record("tool_started", {
-      tool_call_id: event.toolCallId, tool_name: event.toolName,
+    const journal = currentJournal;
+    if (toolTraceEnabled()) journal?.record("tool_started", {
+      tool_call_id: text(event.toolCallId, 128), tool_name: text(event.toolName, 128),
     }, false);
+    const descriptor = journal && waitDescriptor(event);
+    if (!descriptor) return;
+    const payload = { wait_id: event.toolCallId, ...descriptor };
+    activeWaits.set(event.toolCallId, { journal, payload });
+    journal.record("wait_started", payload);
   });
   pi.on("tool_execution_end", (event: any, _ctx: any) => {
-    currentJournal?.record("tool_ended", {
-      tool_call_id: event.toolCallId, tool_name: event.toolName,
+    const wait = activeWaits.get(event.toolCallId);
+    const journal = wait?.journal || currentJournal;
+    if (toolTraceEnabled()) journal?.record("tool_ended", {
+      tool_call_id: text(event.toolCallId, 128), tool_name: text(event.toolName, 128),
       is_error: Boolean(event.isError),
     }, false);
+    if (!wait) return;
+    try {
+      wait.journal.record("wait_ended", wait.payload);
+    } finally {
+      activeWaits.delete(event.toolCallId);
+    }
   });
   pi.on("auto_retry_start", (event: any, _ctx: any) => {
     currentJournal?.record("retry", { attempt: event.attempt,
