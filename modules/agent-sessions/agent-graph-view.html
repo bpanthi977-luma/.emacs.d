@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="agent-graph-token" content="__GRAPH_TOKEN__">
+  <title>Agent graph</title>
+  <link rel="stylesheet" href="/graph/app.css">
+</head>
+<body>
+  <header>
+    <div><h1>Agent graph</h1><p class="subtle">Live topology and historical replay</p></div>
+    <div id="summary" aria-live="polite">Connecting…</div>
+    <button id="refresh" type="button">Refresh</button>
+  </header>
+  <section id="timeline" aria-label="History timeline">
+    <button id="live" type="button">Current</button>
+    <label for="scrubber">Timeline</label>
+    <input id="scrubber" type="range" min="0" max="0" step="1" value="0" disabled>
+    <output id="timestamp" for="scrubber">No events yet</output>
+    <span id="mode"> CURRENT</span>
+  </section>
+  <p id="warning" class="warning" role="alert" hidden></p>
+  <main>
+    <section class="panel graph-panel">
+      <div class="panel-heading"><h2>Topology</h2><span>Click to inspect · drag nodes · drag background to pan · wheel to zoom</span></div>
+      <div class="graph-toolbar">
+        <label for="view-filter">Show</label>
+        <select id="view-filter">
+          <option value="connected" selected>Connected &amp; active agents</option>
+          <option value="all">All agents</option>
+          <option value="running">Running &amp; idle</option>
+        </select>
+        <label class="search-label"><span class="visually-hidden">Find an agent</span>
+          <input id="agent-search" type="search" placeholder="Find agent or id…" autocomplete="off">
+        </label>
+        <label><input id="show-relations" type="checkbox" checked> All relationships</label>
+        <button id="zoom-out" type="button" title="Zoom out">−</button>
+        <button id="zoom-in" type="button" title="Zoom in">+</button>
+        <button id="fit" type="button">Fit</button>
+        <button id="expand" type="button" aria-pressed="false">Expand</button>
+      </div>
+      <div id="graph-canvas" role="img" aria-label="Interactive agent relationship graph. Select nodes with the keyboard or pointer.">
+        <div id="graph-empty">No agents match this view. Try “All agents”.</div>
+      </div>
+      <div id="graph-caption" class="graph-caption"></div>
+      <div class="legend" aria-label="Edge types">
+        <span class="key spawn">Spawn / child</span><span class="key supervision">Supervision</span>
+        <span class="key message">Communication</span><span class="key child_inferred">Inferred process ancestry</span>
+      </div>
+    </section>
+    <aside>
+      <section class="panel"><h2 id="detail-heading">Selection details</h2><div id="detail" class="details">Select a node or an edge.</div></section>
+      <section class="panel"><h2>Relationship details</h2><div id="relationships" class="edge-list">Lines show spawning, supervision, communication, and separately inferred process ancestry.</div></section>
+    </aside>
+  </main>
+  <details class="panel activity"><summary>Event journal (most recent 100)</summary><ol id="activity"></ol></details>
+  <footer>Journal and graph: shared SQLite. Unknown, stale, or stopped does not mean successfully completed. Outboxes retain history while the collector is unavailable. <a href="/graph/status" id="status-link">Collector status</a></footer>
+  <script src="/graph/app.js" defer></script>
+</body>
+</html>
