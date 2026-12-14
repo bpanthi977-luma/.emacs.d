@@ -439,6 +439,41 @@ producer, which alone writes that journal."
         (when (buffer-live-p buffer) (kill-buffer buffer))
         (when (buffer-live-p plain) (kill-buffer plain))))))
 
+(ert-deftest bp/agent-graph-kill-of-detached-process-records-one-end ()
+  "A terminal whose process is no longer the buffer's at kill time (ghostel)
+gets exactly one end, a stop of its still-live shell; the sentinel that fires
+later must not add an unknown one."
+  (bp/agent-graph-operations-test--with-real-store
+    (bp/agent-graph-operations-test--write-agent "pi-parent" "coordinator")
+    (let* ((prepared (bp/agent-graph--prepare-worker
+                      "coordinator" "claude" directory "Detached" "pi-parent"))
+           (buffer (generate-new-buffer " *graph-worker-detached*"))
+           (bp/agent-sessions--db nil)
+           (bp/agent-session-id->buffer (make-hash-table :test 'equal))
+           (bp/agent-sessions (make-hash-table :test 'equal))
+           (bp/agent-orchestration--mail (make-hash-table :test 'equal))
+           process)
+      (unwind-protect
+          (cl-letf (((symbol-function 'bp/agent-sessions--refresh-if-visible) #'ignore))
+            (with-current-buffer buffer
+              (setq-local bp/agent-session-id "worker-detached")
+              (add-hook 'kill-buffer-hook #'bp/agent-session--cleanup nil t))
+            (setq process (make-process :name "agent-graph-worker-detached-fixture"
+                                        :buffer buffer :command '("/bin/cat")
+                                        :noquery t :sentinel #'ignore))
+            (bp/agent-graph--note-worker-launch prepared "worker-detached")
+            (bp/agent-graph--register-worker buffer prepared)
+            (set-process-buffer process nil)
+            (should (kill-buffer buffer))
+            (delete-process process)
+            (accept-process-output nil 0.1)
+            (should (equal (seq-filter
+                            (lambda (kind) (string-prefix-p "invocation_" kind))
+                            (bp/agent-graph-operations-test--kinds "emacs-control-test-1"))
+                           '("invocation_ended"))))
+        (when (process-live-p process) (delete-process process))
+        (when (buffer-live-p buffer) (kill-buffer buffer))))))
+
 (ert-deftest bp/agent-graph-control-sequence-survives-reload ()
   "A fresh sequence cache resumes after the journal's last record."
   (bp/agent-graph-operations-test--with-real-store

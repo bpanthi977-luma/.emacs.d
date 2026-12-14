@@ -309,6 +309,15 @@ test("event journal queries support time windows and filters and reject invalid 
   assert.equal(filteredResult.body.events.length, 1);
   assert.equal(filteredResult.body.events[0].agent_instance_id, "child-1");
 
+  // The timeline asks for the newest window, oldest first, not the oldest one.
+  const all = (await request(harness, "/graph/events")).body.events;
+  const tail = await request(harness, "/graph/events?limit=2&tail=1");
+  assert.deepEqual(tail.body.events.map((item) => item.event_id),
+    all.slice(-2).map((item) => item.event_id));
+  const head = await request(harness, "/graph/events?limit=2");
+  assert.deepEqual(head.body.events.map((item) => item.event_id),
+    all.slice(0, 2).map((item) => item.event_id));
+
   for (const parameter of ["at", "start", "end"]) {
     const invalid = await request(harness, `/graph/events?${parameter}=definitely-invalid`);
     assert.equal(invalid.status, 400, parameter);
@@ -430,6 +439,7 @@ test("static graph UI has a restrictive CSP and never embeds the bearer token in
   const denied = await request(harness, "/graph", { auth: false });
   assert.equal(denied.status, 401);
   assert.equal(denied.raw.includes(harness.token), false);
+  assert.match(denied.raw, /M-x bp\/agent-graph-view/, "the 401 page says how to sign in");
   const html = await request(harness, "/graph");
   assert.equal(html.status, 200);
   assert.match(html.headers.get("content-type"), /^text\/html; charset=utf-8/);
@@ -548,4 +558,20 @@ test("startup recovers durable events from a closed agent outbox and shutdown pr
   const status = await request(restarted, "/graph/status");
   assert.equal(status.body.events, 2);
   assert.equal(status.body.instances, 1);
+});
+
+test("a restarted collector reuses only a private, well-formed previous token", async (t) => {
+  const { previousToken } = await import("./agent-graph-server.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-graph-token-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, "transport.json");
+  const token = "a".repeat(64);
+  assert.equal(previousToken(file), null, "no transport yet");
+  fs.writeFileSync(file, JSON.stringify({ token }), { mode: 0o600 });
+  assert.equal(previousToken(file), token);
+  fs.chmodSync(file, 0o644);
+  assert.equal(previousToken(file), null, "a file others can read is not trusted");
+  fs.writeFileSync(file, JSON.stringify({ token: "short" }), { mode: 0o600 });
+  fs.chmodSync(file, 0o600);
+  assert.equal(previousToken(file), null, "a malformed token is not reused");
 });
