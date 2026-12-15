@@ -1075,6 +1075,19 @@ appears in the HTML or JS the server returns, so a copied page or a
 screenshot cannot leak it. A restarted collector reuses the previous token
 if the transport file is still private, so open tabs stay signed in.
 
+**The layout is physics, not a chart.** The view runs the braindump page's
+d3-force model with its constants (`physics` in `agent-graph-view.js`):
+spring links, strong pairwise repulsion, collision, a weak pull to the
+origin, 20 pre-warm ticks before the first paint, and a drag that pins one
+agent and reheats the rest. It is written out rather than loaded from d3
+because the CSP admits only the page's own script, and the forces are exact
+pairwise (~4 ms a tick at 1300 agents), so Barnes–Hut would be complexity
+for nothing. Positions are kept by agent id across the 3-second refreshes,
+so a refresh with nothing new does not move anything. A new agent or edge
+reheats the simulation, and the agent starts beside one it relates to.
+Physics springs follow every recorded relationship, so toggling "All
+relationships" changes what is drawn, never where things are.
+
 **Every observer writes only its own journal; the collector only reads.**
 Each agent appends to `~/.pi/agent/graph-outbox/<instance-id>/events.jsonl`
 with its own contiguous `source_seq`, and nothing else ever writes that file.
