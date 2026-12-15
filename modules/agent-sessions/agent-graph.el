@@ -659,16 +659,57 @@ so: a Pi child through its producer, Claude and Codex through their first hook."
 Kept because `get-buffer-process' may no longer return it while the buffer
 is being killed (ghostel), and its sentinel must then know the end is noted.")
 
+(defvar bp/agent-session-title-override)
+(defvar bp/agent-session-title)
+
+(defun bp/agent-graph--adopt-session (agent-type agent-session-id)
+  "Return a fresh identity for an unprepared conversation in this buffer.
+A Claude or Codex conversation that no Orca spawn prepared (one typed into a
+terminal, or one older than the graph) is still an agent the user runs, so its
+own hook is evidence enough that it exists.  It claims no parent: a terminal
+proves no spawn, and ancestry is never guessed."
+  (let ((id (bp/agent-graph--uuid)))
+    (list :child_instance_id id :root_trace_id id :parent_instance_id nil
+          :agent_type (format "%s" agent-type)
+          :title (bp/agent-graph--bounded
+                  (or bp/agent-session-title-override bp/agent-session-title
+                      (buffer-name))
+                  200)
+          :worktree (expand-file-name default-directory)
+          :session_id agent-session-id :adopted t)))
+
+(defun bp/agent-graph--adopt-if-needed (agent-type event-name agent-session-id)
+  "Give this buffer's conversation AGENT-SESSION-ID a graph identity if needed.
+An adopted identity belongs to one conversation: a hook from a new one in the
+same terminal (Claude's /clear) ends the old invocation and adopts the new."
+  (let ((prepared bp/agent-graph--worker-identity)
+        (type (format "%s" agent-type)))
+    (when (and (member type '("claude" "codex"))
+               (stringp agent-session-id) (not (string-empty-p agent-session-id))
+               (not (equal event-name "SessionEnd"))
+               (or (null prepared)
+                   (and (plist-get prepared :adopted)
+                        (not (equal (plist-get prepared :session_id)
+                                    agent-session-id)))))
+      (when (and prepared bp/agent-graph--worker-started)
+        (bp/agent-graph--control-record
+         "invocation_ended"
+         (append (bp/agent-graph--worker-child prepared)
+                 '((reason . "conversation_replaced") (evidence . "agent_hook")))))
+      (bp/agent-graph--register-worker-1
+       (current-buffer) (bp/agent-graph--adopt-session type agent-session-id)))))
+
 (defun bp/agent-graph-worker-hook (buffer agent-type event-name agent-session-id)
-  "Record what a Claude or Codex worker's own hook in BUFFER proves.
+  "Record what a Claude or Codex agent's own hook in BUFFER proves.
 Its first hook of any AGENT-TYPE EVENT-NAME but SessionEnd is the evidence
-that the prepared child started; a SessionEnd after that, that it ended.  Turn
-events are not mapped: hooks arrive unordered, and replaying them as status
-would invent sequences that never happened.  A Pi worker's producer owns its
-own journal, so this records nothing for it."
+that the prepared child, or an adopted conversation, started; a SessionEnd
+after that, that it ended.  Turn events are not mapped: hooks arrive unordered,
+and replaying them as status would invent sequences that never happened.  A Pi
+agent's producer owns its own journal, so this records nothing for it."
   (condition-case failure
       (when (buffer-live-p buffer)
         (with-current-buffer buffer
+          (bp/agent-graph--adopt-if-needed agent-type event-name agent-session-id)
           (when-let ((prepared bp/agent-graph--worker-identity))
             (unless (equal (plist-get prepared :agent_type) "pi")
               (cond
@@ -679,14 +720,18 @@ own journal, so this records nothing for it."
                        (append (bp/agent-graph--worker-child prepared)
                                `((runtime_type . ,(format "%s" (or agent-type
                                                                   (plist-get prepared :agent_type))))
-                                 (role . "worker")
+                                 (role . ,(if (plist-get prepared :adopted)
+                                              "session" "worker"))
                                  (label . ,(plist-get prepared :title))
                                  (terminal_id . ,bp/agent-session-id)
                                  (session_id . ,(bp/agent-graph--bounded agent-session-id 128))
                                  (cwd . ,(plist-get prepared :worktree))
                                  (evidence . "agent_hook"))))
                   (setq-local bp/agent-graph--worker-started t)))
-               ((and bp/agent-graph--worker-started (equal event-name "SessionEnd"))
+               ((and bp/agent-graph--worker-started (equal event-name "SessionEnd")
+                     ;; An adopted identity ends only with its own conversation.
+                     (or (not (plist-get prepared :adopted))
+                         (equal (plist-get prepared :session_id) agent-session-id)))
                 (bp/agent-graph--control-record
                  "invocation_ended"
                  (append (bp/agent-graph--worker-child prepared)
@@ -743,8 +788,8 @@ own journal, so this records nothing for it."
 
 (defun bp/agent-graph--register-worker-1 (buffer prepared)
   "Attach PREPARED's identity to BUFFER and observe its terminal process.
-This never derives or mints an identity.  Terminals created without successful
-spawn preparation retain their legacy behavior and produce no graph agent."
+This never mints an identity: PREPARED comes from a spawn, or from
+`bp/agent-graph--adopt-session' once the agent's own hook has fired."
   (when (and (buffer-live-p buffer)
              (plist-get prepared :child_instance_id))
     (with-current-buffer buffer
