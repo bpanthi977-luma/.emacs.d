@@ -474,6 +474,49 @@ later must not add an unknown one."
         (when (process-live-p process) (delete-process process))
         (when (buffer-live-p buffer) (kill-buffer buffer))))))
 
+(ert-deftest bp/agent-graph-unprepared-conversation-becomes-a-node ()
+  "A Claude or Codex conversation no spawn prepared is adopted at its first hook.
+It is a root (no parent is claimed), one node per conversation: a new
+conversation in the same terminal ends the old one, a stale SessionEnd from
+the old one does not end the new, and a Pi hook adopts nothing."
+  (bp/agent-graph-operations-test--with-real-store
+    (let ((buffer (generate-new-buffer " *graph-adopted*")))
+      (unwind-protect
+          (progn
+            (with-current-buffer buffer
+              (setq-local bp/agent-session-id "term-adopt")
+              (setq-local bp/agent-session-title-override "Hand-typed claude"))
+            (bp/agent-graph-worker-hook buffer 'pi "SessionStart" "pi-1")
+            (should-not (buffer-local-value 'bp/agent-graph--worker-identity buffer))
+            (bp/agent-graph-worker-hook buffer 'claude "SessionStart" "conv-1")
+            (bp/agent-graph-worker-hook buffer 'claude "UserPromptSubmit" "conv-1")
+            (let ((first (plist-get (buffer-local-value 'bp/agent-graph--worker-identity buffer)
+                                    :child_instance_id)))
+              (bp/agent-graph-worker-hook buffer 'claude "SessionStart" "conv-2")
+              (bp/agent-graph-worker-hook buffer 'claude "SessionEnd" "conv-1")
+              (let* ((second (plist-get (buffer-local-value 'bp/agent-graph--worker-identity buffer)
+                                        :child_instance_id))
+                     (graph (bp/agent-graph-operations-test--query))
+                     (nodes (alist-get 'nodes graph))
+                     (one (alist-get (intern first) nodes))
+                     (two (alist-get (intern second) nodes)))
+                (should-not (equal first second))
+                (should (equal (bp/agent-graph-operations-test--kinds "emacs-control-test-1")
+                               '("agent_started" "invocation_ended" "agent_started")))
+                (should (equal (alist-get 'role one) "session"))
+                (should (equal (alist-get 'label one) "Hand-typed claude"))
+                (should (equal (alist-get 'session_id one) "conv-1"))
+                (should-not (alist-get 'parent_instance_id one))
+                (should (equal (alist-get 'status one) "stopped"))
+                (should (equal (alist-get 'exit_reason one) "conversation_replaced"))
+                (should (equal (alist-get 'status two) "idle"))
+                (should (equal (alist-get 'terminal_id two) "term-adopt"))
+                (bp/agent-graph-worker-hook buffer 'claude "SessionEnd" "conv-2")
+                (should (equal (alist-get 'status (alist-get (intern second)
+                                                             (alist-get 'nodes (bp/agent-graph-operations-test--query))))
+                               "stopped")))))
+        (when (buffer-live-p buffer) (kill-buffer buffer))))))
+
 (ert-deftest bp/agent-graph-control-sequence-survives-reload ()
   "A fresh sequence cache resumes after the journal's last record."
   (bp/agent-graph-operations-test--with-real-store
