@@ -13,8 +13,8 @@ const warning=document.getElementById("warning");
 const NS="http://www.w3.org/2000/svg";
 let graph=null,at=null,loading=false,selectedId=null,selectedEdge=null;
 let allEvents=[],historySequence=0,historyTimer=null;
-let zoom=1,panX=0,panY=0,autoFit=true,positionCache=new Map(),pointer=null,frame=0;
-let svg,world;
+let zoom=1,panX=0,panY=0,autoFit=true,pointer=null;
+let svg,world,nodeElements=new Map(),edgeElements=[];
 function element(tag,attributes={},text) {
   const el=document.createElement(tag);
   for(const [key,value] of Object.entries(attributes)) {
@@ -58,49 +58,106 @@ function visibleNodes() {
     return !search||`${n.label} ${n.id} ${n.runtime_type} ${n.status}`.toLowerCase().includes(search);
   }).sort((a,b)=>a.first_seen_at.localeCompare(b.first_seen_at)||a.id.localeCompare(b.id));
 }
-function layout(nodes) {
-  const present=new Set(nodes.map(n=>n.id)),positions=new Map();
-  const families=new Map(),children=new Map(),related=new Set();
-  for(const n of nodes) {
-    const key=n.root_trace_id||"unassigned";
-    if(!families.has(key))families.set(key,[]);families.get(key).push(n);
-    if(present.has(n.parent_instance_id)&&n.id!==n.parent_instance_id) {
-      if(!children.has(n.parent_instance_id))children.set(n.parent_instance_id,[]);
-      children.get(n.parent_instance_id).push(n);related.add(n.id);related.add(n.parent_instance_id);
+// Force layout: the model and constants of the braindump page's d3-force
+// graph (bpanthi977.com/js/graph.js), written out here because the page's CSP
+// admits no script but this one. Links are springs, every pair of agents
+// repels, a collision radius keeps circles apart and a weak pull toward the
+// origin keeps separate families on screen. The layout settles on its own;
+// dragging pins an agent and reheats it so its neighbours follow.
+const physics={alpha:0.7,velocityDecay:0.25,linkStrength:0.2,linkDistance:30,
+  charge:-1000,collideRadius:40,collideStrength:1,gravity:0.05,prewarm:20,
+  alphaMin:0.001,dragAlpha:0.3,changeAlpha:0.3};
+const ALPHA_DECAY=1-Math.pow(physics.alphaMin,1/300);
+const sim={nodes:new Map(),links:[],alpha:0,alphaTarget:0,frame:null,shape:""};
+function hashAngle(id) {
+  let h=0;for(const c of String(id))h=(h*31+c.charCodeAt(0))|0;return (h>>>0)/4294967296*2*Math.PI;
+}
+function syncSimulation(nodes) {
+  // Physics uses every recorded relationship between shown agents, not only
+  // the drawn ones, so toggling "All relationships" does not reshuffle.
+  const present=new Set(nodes.map(n=>n.id)),pairs=new Map();
+  const relate=(a,b)=>{if(a&&b&&a!==b&&present.has(a)&&present.has(b))pairs.set(a<b?`${a}|${b}`:`${b}|${a}`,[a,b]);};
+  for(const n of nodes)relate(n.parent_instance_id,n.id);
+  for(const e of graph.edges)relate(e.from,e.to);
+  const neighbours=new Map();
+  for(const [a,b] of pairs.values()) {
+    if(!neighbours.has(a))neighbours.set(a,[]);if(!neighbours.has(b))neighbours.set(b,[]);
+    neighbours.get(a).push(b);neighbours.get(b).push(a);
+  }
+  const first=sim.nodes.size===0,next=new Map();
+  for(const [index,n] of nodes.entries()) {
+    let body=sim.nodes.get(n.id);
+    if(!body) {
+      // A newcomer starts beside an agent it relates to; otherwise on d3's
+      // phyllotaxis spiral, so the initial layout is deterministic.
+      const anchor=(neighbours.get(n.id)||[]).map(id=>next.get(id)||sim.nodes.get(id)).find(Boolean);
+      const angle=hashAngle(n.id),radius=10*Math.sqrt(0.5+index),spiral=index*Math.PI*(3-Math.sqrt(5));
+      body=anchor?{x:anchor.x+Math.cos(angle)*physics.linkDistance*2,y:anchor.y+Math.sin(angle)*physics.linkDistance*2}
+        :{x:radius*Math.cos(spiral),y:radius*Math.sin(spiral)};
+      Object.assign(body,{id:n.id,vx:0,vy:0,fx:null,fy:null});
+    }
+    next.set(n.id,body);
+  }
+  const shape=[...next.keys()].sort().join(",")+"#"+[...pairs.keys()].sort().join(",");
+  const changed=shape!==sim.shape;
+  sim.nodes=next;sim.shape=shape;
+  const degree=new Map();for(const [a,b] of pairs.values()) {degree.set(a,(degree.get(a)||0)+1);degree.set(b,(degree.get(b)||0)+1);}
+  sim.links=[...pairs.values()].map(([a,b])=>({source:next.get(a),target:next.get(b),
+    bias:degree.get(a)/(degree.get(a)+degree.get(b))}));
+  if(first) {sim.alpha=physics.alpha;for(let i=0;i<physics.prewarm;i++)tick();}
+  else if(changed)sim.alpha=Math.max(sim.alpha,physics.changeAlpha);
+  run();
+}
+function tick() {
+  sim.alpha+=(sim.alphaTarget-sim.alpha)*ALPHA_DECAY;
+  const alpha=sim.alpha,bodies=[...sim.nodes.values()];
+  for(const {source:s,target:t,bias} of sim.links) { // d3.forceLink
+    let x=t.x+t.vx-s.x-s.vx||1e-6,y=t.y+t.vy-s.y-s.vy||1e-6;
+    const length=Math.hypot(x,y),k=(length-physics.linkDistance)/length*alpha*physics.linkStrength;
+    x*=k;y*=k;t.vx-=x*bias;t.vy-=y*bias;s.vx+=x*(1-bias);s.vy+=y*(1-bias);
+  }
+  for(let i=0;i<bodies.length;i++) { // d3.forceManyBody, exact rather than Barnes–Hut
+    const a=bodies[i];
+    for(let j=i+1;j<bodies.length;j++) {
+      const b=bodies[j];let dx=b.x-a.x,dy=b.y-a.y;
+      if(!dx&&!dy) {dx=1e-6*(i-j);dy=1e-6;}
+      const w=physics.charge*alpha/Math.max(1,dx*dx+dy*dy);
+      a.vx+=dx*w;a.vy+=dy*w;b.vx-=dx*w;b.vy-=dy*w;
     }
   }
-  for(const e of allEdges())if(present.has(e.from)&&present.has(e.to)) {
-    related.add(e.from);related.add(e.to);
+  const r=physics.collideRadius*2;
+  for(let i=0;i<bodies.length;i++) { // d3.forceCollide on predicted positions
+    const a=bodies[i];
+    for(let j=i+1;j<bodies.length;j++) {
+      const b=bodies[j],dx=a.x+a.vx-b.x-b.vx,dy=a.y+a.vy-b.y-b.vy,l2=dx*dx+dy*dy;
+      if(l2>=r*r)continue;
+      const l=Math.sqrt(l2)||1e-6,k=(r-l)/l*physics.collideStrength*0.5;
+      a.vx+=dx*k;a.vy+=dy*k;b.vx-=dx*k;b.vy-=dy*k;
+    }
   }
-  let leaf=0,treeX=100,maxDepth=0;
-  function place(node,depth,visited) {
-    let result=positions.get(node.id);if(result)return result;
-    result={x:treeX+depth*235,y:leaf};positions.set(node.id,result);
-    if(visited.has(node.id))return result.y;
-    const next=new Set([...visited,node.id]);const kids=children.get(node.id)||[];
-    const y=kids.length?kids.map(kid=>place(kid,depth+1,next)).reduce((a,b)=>a+b,0)/kids.length:leaf++;
-    result.y=y;maxDepth=Math.max(maxDepth,depth);return y;
+  for(const b of bodies) { // d3.forceX/forceY toward the origin, then integrate
+    b.vx-=b.x*physics.gravity*alpha;b.vy-=b.y*physics.gravity*alpha;
+    if(b.fx!==null) {b.x=b.fx;b.vx=0;} else {b.vx*=1-physics.velocityDecay;b.x+=b.vx;}
+    if(b.fy!==null) {b.y=b.fy;b.vy=0;} else {b.vy*=1-physics.velocityDecay;b.y+=b.vy;}
   }
-  const treeFamilies=[];
-  for(const group of families.values())if(group.some(n=>related.has(n.id)))treeFamilies.push(group);
-  // Earliest-created traces stay in the same place as later events arrive.
-  treeFamilies.sort((a,b)=>a[0].first_seen_at.localeCompare(b[0].first_seen_at)||a[0].id.localeCompare(b[0].id));
-  for(const group of treeFamilies) {
-    const roots=group.filter(n=>!present.has(n.parent_instance_id));
-    for(const node of [...roots,...group])place(node,0,new Set());
-    treeX+=(maxDepth+2)*235;maxDepth=0;leaf+=1.5;
+}
+function run() {
+  if(sim.frame!==null)return;
+  const step=()=>{
+    sim.frame=null;tick();renderPositions();
+    if(sim.alpha>=physics.alphaMin||sim.alphaTarget>0)sim.frame=requestAnimationFrame(step);
+  };
+  if(sim.alpha>=physics.alphaMin||sim.alphaTarget>0)sim.frame=requestAnimationFrame(step);
+}
+function renderPositions() {
+  for(const [id,group] of nodeElements) {
+    const p=sim.nodes.get(id);if(p)group.setAttribute("transform",`translate(${p.x.toFixed(1)} ${p.y.toFixed(1)})`);
   }
-  const isolated=nodes.filter(n=>!related.has(n.id));
-  const width=Math.max(350,canvas.clientWidth-treeX-150);
-  const columns=Math.max(2,Math.min(7,Math.floor(width/165)));
-  for(const [index,node] of isolated.entries())positions.set(node.id,
-    {x:treeX+(index%columns)*165,y:Math.floor(index/columns)});
-  for(const [id,point] of positions) {
-    const saved=positionCache.get(id);
-    if(saved)positions.set(id,saved);else positions.set(id,{x:point.x+65,y:point.y*150+85});
+  for(const {edge,line,label} of edgeElements) {
+    const a=sim.nodes.get(edge.from),b=sim.nodes.get(edge.to);if(!a||!b)continue;
+    line.setAttribute("d",edgePath(edge,sim.nodes));
+    label.setAttribute("x",((a.x+b.x)/2+8).toFixed(1));label.setAttribute("y",((a.y+b.y)/2-12).toFixed(1));
   }
-  positionCache=positions;
-  return positions;
 }
 function targets(a,b) {
   const dx=b.x-a.x,dy=b.y-a.y,length=Math.max(1,Math.hypot(dx,dy));
@@ -111,10 +168,7 @@ function edgePath(e,points) {
   const {a,b,dx,dy,length}=targets(points.get(e.from),points.get(e.to));
   const bow=e.kind==="message"?-45:e.kind==="supervision"?35:0;
   const cx=(a.x+b.x)/2-dy/length*bow,cy=(a.y+b.y)/2+dx/length*bow;
-  if(Math.abs(bow)<1) { // Symmetric tree bends, not plain list connectors.
-    const side=Math.max(35,Math.abs(b.x-a.x)*.45);
-    return `M${a.x},${a.y} C${a.x+side},${a.y} ${b.x-side},${b.y} ${b.x},${b.y}`;
-  }
+  if(Math.abs(bow)<1)return `M${a.x.toFixed(1)},${a.y.toFixed(1)} L${b.x.toFixed(1)},${b.y.toFixed(1)}`;
   return `M${a.x},${a.y} Q${cx},${cy} ${b.x},${b.y}`;
 }
 function makeDefinitions() {
@@ -129,17 +183,21 @@ function makeDefinitions() {
 function viewport() {
   if(!world)return;
   world.setAttribute("transform",`translate(${panX.toFixed(2)} ${panY.toFixed(2)}) scale(${zoom})`);
+  // Like the braindump graph: names only once zoomed in far enough to read.
+  svg.classList.toggle("zoomed-out",zoom<0.5);
 }
 function drawGraph() {
   canvas.replaceChildren();canvas.appendChild(shape("svg",{id:"graph-svg",role:"group",tabindex:0}));
   svg=canvas.firstChild;
-  const nodes=visibleNodes(),points=layout(nodes),edges=allEdges().filter(e=>
+  const nodes=visibleNodes();syncSimulation(nodes);
+  const points=sim.nodes,edges=allEdges().filter(e=>
     points.has(e.from)&&points.has(e.to)&&(document.getElementById("show-relations").checked||["spawn","child_inferred"].includes(e.kind)));
   svg.setAttribute("viewBox",`0 0 ${Math.max(200,canvas.clientWidth)} ${Math.max(200,canvas.clientHeight)}`);
   svg.setAttribute("aria-label",`${nodes.length} agents and ${edges.length} visible relationships`);
   svg.appendChild(makeDefinitions());
   const edgeLayer=shape("g",{class:"edge-layer"}),nodeLayer=shape("g",{class:"node-layer"});
   world=shape("g",{});world.append(edgeLayer,nodeLayer);svg.appendChild(world);
+  nodeElements=new Map();edgeElements=[];
   for(const [index,e] of edges.entries()) {
     const group=shape("g",{class:`graph-link ${e.kind}`,"data-edge":`${e.kind}:${e.id}`,
       tabindex:0,role:"button","aria-label":`${e.kind} from ${e.from} to ${e.to}, ${e.status||"observed"}`});
@@ -148,7 +206,7 @@ function drawGraph() {
       "marker-end":`url(#arrow-${e.kind})`});
     const a=points.get(e.from),b=points.get(e.to);
     const kind=shape("text",{x:(a.x+b.x)/2+8,y:(a.y+b.y)/2-12,class:"edge-label"},e.kind);
-    group.append(title,line,kind);
+    group.append(title,line,kind);edgeElements.push({edge:e,line,label:kind});
     const choose=()=>{selectedEdge=group.getAttribute("data-edge");showDetail(edgeByKey(selectedEdge));drawGraph();};
     group.addEventListener("click",event=>{event.stopPropagation();choose();});
     group.addEventListener("keydown",event=>{if(event.key==="Enter"||event.key===" ") {event.preventDefault();choose();}});
@@ -164,7 +222,7 @@ function drawGraph() {
     const type=shape("text",{x:0,y:4,class:"node-type","text-anchor":"middle"},node.runtime_type||"agent");
     const label=shape("text",{x:0,y:43,class:"node-label","text-anchor":"middle"},short(node.label,23));
     const status=shape("text",{x:0,y:58,class:"node-status","text-anchor":"middle"},node.status);
-    group.append(title,ring,circle,type,label,status);
+    group.append(title,ring,circle,type,label,status);nodeElements.set(node.id,group);
     const choose=()=>{
       selectedId=node.id;selectedEdge=null;showDetail(node);relationships();
       // Keep the actual pointer-owning SVG element mounted. A redraw on mousedown
@@ -182,8 +240,6 @@ function drawGraph() {
       // A circular node's pointer capture must survive incident-edge changes.
       canvas.setPointerCapture(event.pointerId);
     });
-    group.addEventListener("pointerup",()=>{pointer=null;});
-    group.addEventListener("pointercancel",()=>{pointer=null;});
     nodeLayer.appendChild(group);
   }
   const empty=element("div",{id:"graph-empty"},`${nodes.length? "":"No agents match this view. Try “All agents”."}`);
@@ -193,18 +249,20 @@ function drawGraph() {
   document.getElementById("graph-caption").textContent=
     `${nodes.length} shown of ${graph.counts.nodes} agents · ${edges.length} shown of ${allEdges().length} relationship types. ${graph.edges.length?"":"No pre-instrumentation edges can be inferred; these invocations are separate, not a failed tree."}`;
 }
-function moveAgent(id,point) {
-  positionCache.set(id,point);
-  const group=[...svg.querySelectorAll(".agent-node")].find(node=>node.dataset.agent===id);
-  if(group)group.setAttribute("transform",`translate(${point.x} ${point.y})`);
-  const edgeLayer=svg.querySelector(".edge-layer");
-  for(const element of edgeLayer.children) {
-    const edge=edgeByKey(element.getAttribute("data-edge"));
-    if(edge?.from!==id&&edge?.to!==id)continue;
-    element.querySelector(".link-line")?.setAttribute("d",edgePath(edge,positionCache));
-    const a=positionCache.get(edge.from),b=positionCache.get(edge.to),label=element.querySelector(".edge-label");
-    if(label){label.setAttribute("x",(a.x+b.x)/2+8);label.setAttribute("y",(a.y+b.y)/2-12);}
+function dragAgent(id,point) {
+  // Pinned to the pointer and drawn now, not on the next frame; the
+  // reheated simulation moves its neighbours.
+  const body=sim.nodes.get(id);if(!body)return;
+  body.fx=body.x=point.x;body.fy=body.y=point.y;
+  if(sim.alphaTarget!==physics.dragAlpha) {sim.alphaTarget=physics.dragAlpha;run();}
+  renderPositions();
+}
+function releaseAgent() {
+  if(pointer?.kind==="node") {
+    const body=sim.nodes.get(pointer.id);if(body){body.fx=null;body.fy=null;}
+    sim.alphaTarget=0;
   }
+  pointer=null;
 }
 function short(value,length) {return String(value||"unknown").length>length?`${String(value).slice(0,length-1)}…`:String(value||"unknown");}
 function edgeByKey(key) {return allEdges().find(e=>`${e.kind}:${e.id}`===key)||null;}
@@ -212,15 +270,15 @@ function screenPoint(event) {
   const rect=canvas.getBoundingClientRect();return {x:(event.clientX-rect.left-panX)/zoom,y:(event.clientY-rect.top-panY)/zoom};
 }
 function fitGraph(adjust=true) {
-  const values=[...positionCache.values()];if(!values.length)return;
+  const values=[...sim.nodes.values()];if(!values.length)return;
   const minX=Math.min(...values.map(p=>p.x))-100,maxX=Math.max(...values.map(p=>p.x))+100;
   const minY=Math.min(...values.map(p=>p.y))-100,maxY=Math.max(...values.map(p=>p.y))+100;
   const width=canvas.clientWidth,height=canvas.clientHeight;
-  const next=Math.max(.1,Math.min(1.3,width/(maxX-minX),height/(maxY-minY)));
+  const next=Math.max(.02,Math.min(1.3,width/(maxX-minX),height/(maxY-minY)));
   zoom=next;panX=(width-next*(maxX-minX))/2-next*minX;panY=(height-next*(maxY-minY))/2-next*minY;viewport();
 }
 function zoomAt(next,x=canvas.clientWidth/2,y=canvas.clientHeight/2) {
-  const old=zoom;zoom=Math.max(.1,Math.min(4,next));panX=x-(x-panX)*zoom/old;panY=y-(y-panY)*zoom/old;viewport();
+  const old=zoom;zoom=Math.max(.02,Math.min(8,next));panX=x-(x-panX)*zoom/old;panY=y-(y-panY)*zoom/old;viewport();
 }
 function showDetail(subject) {
   const target=document.getElementById("detail"),heading=document.getElementById("detail-heading");
@@ -320,13 +378,13 @@ canvas.addEventListener("pointerdown",event=>{if(event.button!==0)return;pointer
 canvas.addEventListener("pointermove",event=>{
   if(pointer?.kind==="node") {
     if(Math.hypot(event.clientX-pointer.startX,event.clientY-pointer.startY)>3)pointer.moved=true;
-    if(pointer.moved)moveAgent(pointer.id,screenPoint(event));
+    if(pointer.moved)dragAgent(pointer.id,screenPoint(event));
     return;
   }
   if(pointer?.kind!=="pan")return;panX+=event.clientX-pointer.x;panY+=event.clientY-pointer.y;
   pointer.x=event.clientX;pointer.y=event.clientY;viewport();
 });
-for(const name of ["pointerup","pointercancel"])canvas.addEventListener(name,()=>{pointer=null;});
+for(const name of ["pointerup","pointercancel"])canvas.addEventListener(name,releaseAgent);
 canvas.addEventListener("wheel",event=>{event.preventDefault();const rect=canvas.getBoundingClientRect();zoomAt(zoom*(event.deltaY>0?.9:1.1),event.clientX-rect.left,event.clientY-rect.top);},{passive:false});
 document.getElementById("status-link").addEventListener("click",event=>{event.preventDefault();window.open("/graph/status","_blank","noopener,noreferrer");});
 let stream,subscribed=false;
