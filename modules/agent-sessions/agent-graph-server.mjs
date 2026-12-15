@@ -120,7 +120,7 @@ export class GraphServer {
     if(pathname==="/graph/app.js" || pathname==="/graph/app.css") {
       const file=pathname.endsWith("app.js")?"agent-graph-view.js":"agent-graph-view.css";
       response.writeHead(200,this.headers({"Content-Type":file.endsWith(".js")?"text/javascript; charset=utf-8":"text/css; charset=utf-8"}));
-      return response.end(fs.readFileSync(path.join(ownDir,file)));
+      return response.end(fs.readFileSync(path.join(ownDir,"graph-view",file)));
     }
     if(pathname==="/graph" || pathname==="/graph/") {
       // Do not expose the credential in a public HTML response. The one-time
@@ -135,7 +135,7 @@ export class GraphServer {
           "opens a one-time link that signs this browser in.\n");
       }
       if(request.method!=="GET") return this.respond(response,405,{error:"method not allowed"});
-      const html=fs.readFileSync(path.join(ownDir,"agent-graph-view.html"),"utf8")
+      const html=fs.readFileSync(path.join(ownDir,"graph-view","agent-graph-view.html"),"utf8")
         .replace("__GRAPH_TOKEN__",esc(this.token));
       response.writeHead(200,this.headers({"Content-Type":"text/html; charset=utf-8",
         "Content-Security-Policy":"default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"}));

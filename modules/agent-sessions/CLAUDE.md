@@ -23,8 +23,8 @@ code says *what* it does; this file records *why*, so the intent survives edits.
   before redesigning this, not as a description of what is here.
 - `agent-graph*` — the agent graph (see "Agent graph"): `agent-graph-pi.ts`
   is the Pi producer, `agent-graph.mjs` the store and replay,
-  `agent-graph-server.mjs` the loopback collector, `agent-graph-view.*` the
-  page, and `agent-graph.el` the collector lifecycle plus Emacs's own
+  `agent-graph-server.mjs` the loopback collector, `graph-view/` the
+  page (HTML, JS, CSS), and `agent-graph.el` the collector lifecycle plus Emacs's own
   control-plane journal.
 - Wiring/config is in `../agent-session-config.el`.
 
@@ -1076,7 +1076,7 @@ screenshot cannot leak it. A restarted collector reuses the previous token
 if the transport file is still private, so open tabs stay signed in.
 
 **The layout is physics, not a chart.** The view runs the braindump page's
-d3-force model with its constants (`physics` in `agent-graph-view.js`):
+d3-force model with its constants (`physics` in `graph-view/agent-graph-view.js`):
 spring links, strong pairwise repulsion, collision, a weak pull to the
 origin, 20 pre-warm ticks before the first paint, and a drag that pins one
 agent and reheats the rest. It is written out rather than loaded from d3

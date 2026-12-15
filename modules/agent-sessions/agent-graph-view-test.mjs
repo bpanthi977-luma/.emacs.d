@@ -280,7 +280,7 @@ function nearestNode(point, nodes) {
 
 test("real Chrome renders and replays the three-agent SVG graph safely", { timeout: 90_000 }, async (t) => {
   assert.ok(fs.existsSync(CHROME), `Required Chrome binary is missing: ${CHROME}`);
-  const appSource = fs.readFileSync(new URL("./agent-graph-view.js", import.meta.url), "utf8");
+  const appSource = fs.readFileSync(new URL("./graph-view/agent-graph-view.js", import.meta.url), "utf8");
   assert.match(appSource, /agent-node/, "The SVG UI implementation is not present yet");
   assert.match(appSource, /graph-link/, "The SVG edge implementation is not present yet");
   assert.doesNotMatch(appSource, /\beval\s*\(|new\s+Function\s*\(/);
