@@ -14,22 +14,43 @@
     <button id="refresh" type="button">Refresh</button>
   </header>
   <section id="timeline" aria-label="History timeline">
-    <button id="live" type="button">Current</button>
-    <label for="scrubber">Timeline</label>
-    <input id="scrubber" type="range" min="0" max="0" step="1" value="0" disabled>
-    <output id="timestamp" for="scrubber">No events yet</output>
-    <span id="mode"> CURRENT</span>
+    <div class="timeline-controls">
+      <button id="step-back" type="button" title="Previous event" aria-label="Previous event">⏮</button>
+      <button id="play" type="button" aria-pressed="false">▶ Play</button>
+      <button id="step-forward" type="button" title="Next event" aria-label="Next event">⏭</button>
+      <label for="play-mode" class="visually-hidden">Playback</label>
+      <select id="play-mode">
+        <option value="event" selected>One event at a time</option>
+        <option value="time">Accelerated time</option>
+      </select>
+      <label for="play-speed" class="visually-hidden">Speed</label>
+      <select id="play-speed"></select>
+      <label for="jump" class="jump-label">Go to</label>
+      <input id="jump" type="datetime-local" step="1">
+      <button id="live" type="button">Current</button>
+      <span id="mode"> CURRENT</span>
+    </div>
+    <div class="timeline-track">
+      <svg id="ticks" aria-hidden="true" preserveAspectRatio="none"></svg>
+      <label for="scrubber" class="visually-hidden">Timeline</label>
+      <input id="scrubber" type="range" min="0" max="0" step="any" value="0" disabled>
+    </div>
+    <div class="timeline-scale">
+      <span id="range-start"></span>
+      <output id="timestamp" for="scrubber">No events yet</output>
+      <span id="range-end"></span>
+    </div>
   </section>
   <p id="warning" class="warning" role="alert" hidden></p>
   <main>
     <section class="panel graph-panel">
-      <div class="panel-heading"><h2>Topology</h2><span>Click to inspect · drag nodes · drag background to pan · wheel to zoom</span></div>
+      <div class="panel-heading"><h2>Topology</h2><span>Click to inspect · click a group to open it · drag nodes · drag background to pan · wheel to zoom</span></div>
       <div class="graph-toolbar">
         <label for="view-filter">Show</label>
         <select id="view-filter">
-          <option value="connected" selected>Connected &amp; active agents</option>
+          <option value="running" selected>Running &amp; idle, with their parents</option>
+          <option value="connected">Connected &amp; active agents</option>
           <option value="all">All agents</option>
-          <option value="running">Running &amp; idle</option>
         </select>
         <label class="search-label"><span class="visually-hidden">Find an agent</span>
           <input id="agent-search" type="search" placeholder="Find agent or id…" autocomplete="off">
@@ -38,6 +59,7 @@
         <button id="zoom-out" type="button" title="Zoom out">−</button>
         <button id="zoom-in" type="button" title="Zoom in">+</button>
         <button id="fit" type="button">Fit</button>
+        <button id="collapse-all" type="button" title="Fold every opened group back">Collapse groups</button>
         <button id="expand" type="button" aria-pressed="false">Expand</button>
       </div>
       <div id="graph-canvas" role="img" aria-label="Interactive agent relationship graph. Select nodes with the keyboard or pointer.">
@@ -46,7 +68,7 @@
       <div id="graph-caption" class="graph-caption"></div>
       <div class="legend" aria-label="Edge types">
         <span class="key spawn">Spawn / child</span><span class="key supervision">Supervision</span>
-        <span class="key message">Communication</span><span class="key child_inferred">Inferred process ancestry</span>
+        <span class="key message">Communication</span><span class="key child_inferred">Inferred process ancestry</span><span class="key group">Group of inactive agents (click to open)</span>
       </div>
     </section>
     <aside>
