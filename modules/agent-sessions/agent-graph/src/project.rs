@@ -838,3 +838,135 @@ impl Projection {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::validate;
+    use serde_json::json;
+
+    pub fn ev(agent: &str, seq: i64, at: &str, kind: &str, payload: Value) -> Event {
+        validate(json!({"schema_version":1,"event_id":format!("{agent}-{seq}"),"agent_instance_id":agent,
+            "source_seq":seq,"occurred_at":at,"kind":kind,"payload":payload}))
+        .unwrap()
+    }
+    fn replay(events: &[Event]) -> Projection {
+        let mut p = Projection::new();
+        for e in events {
+            p.apply(e);
+        }
+        p
+    }
+
+    #[test]
+    fn a_started_agent_is_idle_then_running_then_stopped() {
+        let mut p = Projection::new();
+        assert!(p.apply(&ev(
+            "a",
+            1,
+            "2026-01-01T00:00:00Z",
+            "agent_started",
+            json!({"runtime_type":"pi","task_label":"coordinator","process":{"pid":1}})
+        )));
+        assert_eq!(p.nodes["a"].status, "idle");
+        assert_eq!(p.nodes["a"].label, "coordinator");
+        assert!(p.apply(&ev("a", 2, "2026-01-01T00:00:01Z", "turn_started", json!({}))));
+        assert_eq!(p.nodes["a"].status, "running");
+        assert!(!p.apply(&ev("a", 3, "2026-01-01T00:00:02Z", "heartbeat", json!({}))));
+        assert!(!p.apply(&ev("a", 4, "2026-01-01T00:00:03Z", "tool_started", json!({}))));
+        assert_eq!(p.nodes["a"].tool_calls, 1);
+        p.apply(&ev("a", 5, "2026-01-01T00:00:04Z", "invocation_ended", json!({"reason":"shutdown"})));
+        p.apply(&ev("a", 6, "2026-01-01T00:00:05Z", "invocation_unknown", json!({"reason":"lost"})));
+        assert_eq!(p.nodes["a"].status, "stopped");
+        assert_eq!(p.nodes["a"].exit_reason.as_deref(), Some("shutdown"));
+    }
+
+    #[test]
+    fn a_spawn_with_a_named_parent_is_an_edge_and_a_parent() {
+        let p = replay(&[
+            ev("parent", 1, "2026-01-01T00:00:00Z", "agent_started", json!({})),
+            ev(
+                "parent",
+                2,
+                "2026-01-01T00:00:01Z",
+                "spawn_requested",
+                json!({"child_instance_id":"child","spawn_id":"s1","label":"worker"}),
+            ),
+            ev("parent", 3, "2026-01-01T00:00:02Z", "spawn_attempted", json!({"spawn_id":"s1","terminal_id":"t1"})),
+        ]);
+        assert_eq!(p.nodes["child"].parent_instance_id.as_deref(), Some("parent"));
+        assert_eq!(p.nodes["child"].status, "starting");
+        assert_eq!(p.nodes["child"].terminal_id.as_deref(), Some("t1"));
+        let edge = &p.edges["spawn:s1"];
+        assert_eq!(
+            (edge.from.as_deref(), edge.to.as_deref(), edge.status.as_str()),
+            (Some("parent"), Some("child"), "attempted")
+        );
+        assert_eq!(p.roots(), vec!["parent".to_string()]);
+    }
+
+    #[test]
+    fn identity_is_first_writer_wins_and_conflicts_are_kept() {
+        let p = replay(&[
+            ev("a", 1, "2026-01-01T00:00:00Z", "agent_started", json!({"parent_instance_id":"p1"})),
+            ev("a", 2, "2026-01-01T00:00:01Z", "agent_resumed", json!({"parent_instance_id":"p2"})),
+        ]);
+        assert_eq!(p.nodes["a"].parent_instance_id.as_deref(), Some("p1"));
+        assert_eq!(p.nodes["a"].resume_count, 1);
+        assert_eq!(p.conflicts.len(), 1);
+        assert_eq!(p.conflicts[0].ignored, "p2");
+    }
+
+    #[test]
+    fn control_events_apply_to_their_subject_and_never_make_a_node_of_emacs() {
+        let p = replay(&[
+            ev(
+                "emacs-control-1-2",
+                1,
+                "2026-01-01T00:00:00Z",
+                "agent_started",
+                json!({"subject_instance_id":"w","runtime_type":"claude","terminal_id":"t9"}),
+            ),
+            ev("emacs-control-1-2", 2, "2026-01-01T00:00:01Z", "heartbeat", json!({})),
+        ]);
+        assert!(!p.nodes.contains_key("emacs-control-1-2"));
+        assert_eq!(p.nodes["w"].started_evidence.as_deref(), Some("emacs-control"));
+        assert_eq!(p.nodes["w"].runtime_type, "claude");
+    }
+
+    #[test]
+    fn mail_resolves_terminals_to_the_agent_holding_them() {
+        let p = replay(&[
+            ev("a", 1, "2026-01-01T00:00:00Z", "agent_started", json!({"terminal_id":"ta"})),
+            ev(
+                "emacs-control-1-2",
+                1,
+                "2026-01-01T00:00:01Z",
+                "mail_sent",
+                json!({"message_id":"m1","from":{"kind":"terminal","key":"ta"},"to":{"kind":"terminal","key":"tb"},"subject":"hi"}),
+            ),
+            ev("emacs-control-1-2", 2, "2026-01-01T00:00:02Z", "mail_read", json!({"message_id":"m1"})),
+        ]);
+        let edge = &p.edges["message:m1"];
+        assert_eq!(edge.from.as_deref(), Some("a"));
+        assert_eq!(edge.to.as_deref(), Some("tb"));
+        assert_eq!(edge.status, "read");
+        assert_eq!(p.messages["m1"].from.evidence.as_deref(), Some("terminal"));
+    }
+
+    #[test]
+    fn a_coordinator_without_identity_is_inferred_ancestry_not_a_parent() {
+        let p = replay(&[
+            ev("a", 1, "2026-01-01T00:00:00Z", "agent_started", json!({"terminal_id":"ta"})),
+            ev(
+                "emacs-control-1-2",
+                1,
+                "2026-01-01T00:00:01Z",
+                "spawn_requested",
+                json!({"child_instance_id":"c","spawn_id":"s","parent_ref":{"kind":"terminal","key":"ta"}}),
+            ),
+        ]);
+        assert!(p.nodes["c"].parent_instance_id.is_none());
+        assert!(!p.nodes["c"].explicit_spawn);
+        assert_eq!(p.edges["child_inferred:s"].evidence.as_deref(), Some("coordinator_terminal"));
+    }
+}

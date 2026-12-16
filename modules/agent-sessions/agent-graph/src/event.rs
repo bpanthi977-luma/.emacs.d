@@ -248,3 +248,42 @@ pub fn truthy(value: &Value) -> bool {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn times_normalize_to_millisecond_utc() {
+        assert_eq!(valid_time(&json!("2026-12-16T04:54:39.5+01:00")).unwrap(), "2026-12-16T03:54:39.500Z");
+        assert_eq!(valid_time(&json!(1_700_000_000)).unwrap(), "2023-11-14T22:13:20.000Z");
+        assert_eq!(valid_time(&json!(1_700_000_000_123i64)).unwrap(), "2023-11-14T22:13:20.123Z");
+        assert!(valid_time(&json!("never")).is_none());
+        assert!(valid_time(&json!(null)).is_none());
+    }
+
+    #[test]
+    fn ids_follow_the_shared_grammar() {
+        assert!(valid_id("a9692cec-9d94-4862-a8fb-63005079117f"));
+        assert!(valid_id("emacs-control-123-456"));
+        assert!(!valid_id("-leading"));
+        assert!(!valid_id("has space"));
+        assert!(!valid_id(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn envelope_errors_name_the_field() {
+        let good = json!({"schema_version":1,"event_id":"e1","agent_instance_id":"a","source_seq":1,
+            "occurred_at":"2026-01-01T00:00:00Z","kind":"heartbeat","payload":{}});
+        assert!(validate(good.clone()).is_ok());
+        let mut bad = good.clone();
+        bad["kind"] = json!("nope");
+        assert_eq!(validate(bad).unwrap_err(), "unsupported event kind");
+        let mut bad = good.clone();
+        bad["source_seq"] = json!(0);
+        assert_eq!(validate(bad).unwrap_err(), "invalid source_seq");
+        let mut bad = good;
+        bad["payload"] = json!({"agent_instance_id":"other"});
+        assert_eq!(validate(bad).unwrap_err(), "payload/envelope identity mismatch");
+    }
+}

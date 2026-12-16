@@ -370,3 +370,84 @@ pub fn status_summary(statuses: &[(String, usize)]) -> String {
     statuses.iter().map(|(s, n)| format!("{n} {s}")).collect::<Vec<_>>().join(" · ")
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::validate;
+    use serde_json::json;
+
+    fn replay(lines: &[(&str, i64, &str, serde_json::Value)]) -> Projection {
+        let mut p = Projection::new();
+        for (i, (agent, seq, kind, payload)) in lines.iter().enumerate() {
+            p.apply(
+                &validate(json!({"schema_version":1,"event_id":format!("{agent}-{seq}"),
+                "agent_instance_id":agent,"source_seq":seq,
+                "occurred_at":format!("2026-01-01T00:{:02}:00Z", i),"kind":kind,"payload":payload}))
+                .unwrap(),
+            );
+        }
+        p
+    }
+
+    fn coordinator_with_finished_workers(n: usize) -> Projection {
+        let mut lines = vec![("boss", 1, "agent_started", json!({}))];
+        let names: Vec<String> = (0..n).map(|i| format!("w{i}")).collect();
+        for (i, name) in names.iter().enumerate() {
+            lines.push((
+                "boss",
+                2 + i as i64,
+                "spawn_requested",
+                json!({"child_instance_id":name,"spawn_id":format!("s{i}")}),
+            ));
+        }
+        let mut p = replay(&lines);
+        for name in &names {
+            p.nodes.get_mut(name).unwrap().status = "stopped".into();
+        }
+        p
+    }
+
+    #[test]
+    fn finished_children_fold_into_one_group_and_their_edges_merge() {
+        let p = coordinator_with_finished_workers(5);
+        let all = Settings { filter: Some(Filter::All), ..Settings::default() };
+        let model = build(&p, &Overlay::new(), &all);
+        let ids: Vec<&str> = model.items.iter().map(Item::id).collect();
+        assert_eq!(ids, vec!["boss", "group:boss"]);
+        assert_eq!(model.hidden, 5);
+        assert_eq!(model.edges.len(), 1);
+        assert_eq!(model.edges[0].count, Some(5));
+        assert_eq!(model.edges[0].key, "spawn:boss>group:boss");
+    }
+
+    #[test]
+    fn opening_a_group_shows_members_and_keeps_the_rest_folded() {
+        let p = coordinator_with_finished_workers(30);
+        let settings = Settings {
+            filter: Some(Filter::All),
+            expanded: HashMap::from([("boss".into(), GROUP_STEP)]),
+            ..Settings::default()
+        };
+        let model = build(&p, &Overlay::new(), &settings);
+        assert_eq!(model.items.len(), 1 + GROUP_STEP + 1);
+        assert_eq!(model.groups["boss"].opened, GROUP_STEP);
+        assert_eq!(model.hidden, 5);
+    }
+
+    #[test]
+    fn the_default_view_shows_only_active_agents_and_their_parents() {
+        let p = coordinator_with_finished_workers(5);
+        let model = build(&p, &Overlay::new(), &Settings::default());
+        let ids: Vec<&str> = model.items.iter().map(Item::id).collect();
+        assert_eq!(ids, vec!["boss"]);
+    }
+
+    #[test]
+    fn a_search_keeps_the_match_and_its_ancestors() {
+        let p = coordinator_with_finished_workers(5);
+        let settings = Settings { filter: Some(Filter::All), search: "w3".into(), ..Settings::default() };
+        let model = build(&p, &Overlay::new(), &settings);
+        let ids: Vec<&str> = model.items.iter().map(Item::id).collect();
+        assert_eq!(ids, vec!["boss", "w3"]);
+    }
+}

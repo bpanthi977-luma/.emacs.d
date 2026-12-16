@@ -270,3 +270,41 @@ impl Sim {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::view::model::AgentView;
+
+    fn agent(id: &str) -> Item {
+        Item::Agent {
+            agent: AgentView {
+                id: id.into(),
+                label: id.into(),
+                status: "idle".into(),
+                runtime_type: "pi".into(),
+                parent: None,
+                last_event_at: String::new(),
+            },
+            group: None,
+            origin: None,
+        }
+    }
+
+    #[test]
+    fn linked_nodes_settle_near_the_link_distance_and_positions_survive_a_resync() {
+        let items = vec![agent("a"), agent("b"), agent("c")];
+        let relations = vec![("a".to_string(), "b".to_string())];
+        let mut sim = Sim::default();
+        sim.sync(&items, &relations);
+        while sim.running() {
+            sim.tick();
+        }
+        let (a, b, c) = (sim.get("a").unwrap().clone(), sim.get("b").unwrap().clone(), sim.get("c").unwrap().clone());
+        let linked = (a.x - b.x).hypot(a.y - b.y);
+        let unlinked = (a.x - c.x).hypot(a.y - c.y);
+        assert!(linked < unlinked, "a spring pulls a and b together: {linked} vs {unlinked}");
+        sim.sync(&items, &relations);
+        assert_eq!(sim.get("a").unwrap().x, a.x, "a refresh with nothing new moves nothing");
+        assert!(!sim.running());
+    }
+}

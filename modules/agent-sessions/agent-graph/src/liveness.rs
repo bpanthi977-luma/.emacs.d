@@ -116,3 +116,50 @@ pub fn reconcile(projection: &Projection, now: i64, probe: &mut dyn Probe) -> Ov
     overlay
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::validate;
+    use serde_json::json;
+
+    struct Fake(HashMap<u32, u64>);
+    impl Probe for Fake {
+        fn host(&self) -> Option<String> {
+            Some("here".into())
+        }
+        fn started(&mut self, pid: u32) -> Option<u64> {
+            self.0.get(&pid).copied()
+        }
+    }
+    fn started(agent: &str, at: &str, pid: u64, start: &str) -> crate::event::Event {
+        validate(json!({"schema_version":1,"event_id":agent,"agent_instance_id":agent,"source_seq":1,
+            "occurred_at":at,"kind":"agent_started",
+            "payload":{"process":{"pid":pid,"hostname":"here","start_time":start}}}))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_reused_pid_is_disconnected_and_a_matching_one_is_alive_however_quiet() {
+        let start = "Tue Dec 15 20:54:34 2026";
+        let seconds = lstart_seconds(start).unwrap() as u64;
+        let mut p = Projection::new();
+        p.apply(&started("same", "2026-01-01T00:00:00Z", 10, start));
+        p.apply(&started("reused", "2026-01-01T00:00:00Z", 11, start));
+        p.apply(&started("gone", "2026-01-01T00:00:00Z", 12, start));
+        let mut probe = Fake(HashMap::from([(10, seconds), (11, seconds + 60)]));
+        let now = millis("2026-01-01T01:00:00Z");
+        let overlay = reconcile(&p, now, &mut probe);
+        assert_eq!(overlay["same"].status, "idle");
+        assert_eq!(overlay["same"].evidence.as_deref(), Some("pid_start_match"));
+        assert_eq!(overlay["reused"].status, "stale", "a quiet disconnected agent then reads stale");
+        assert_eq!(overlay["reused"].previous_status.as_deref(), Some("disconnected"));
+        assert_eq!(overlay["gone"].status, "stale");
+        assert_eq!(overlay["gone"].evidence.as_deref(), Some("process_unavailable"));
+    }
+
+    #[test]
+    fn lstart_reads_space_padded_days() {
+        assert!(lstart_seconds("Sat Dec  5 09:01:02 2026").is_some());
+        assert!(lstart_seconds("nonsense").is_none());
+    }
+}

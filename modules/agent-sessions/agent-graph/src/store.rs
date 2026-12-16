@@ -274,3 +274,104 @@ impl Cursor {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn line(agent: &str, seq: i64, at: &str, kind: &str, payload: &str) -> String {
+        format!(
+            r#"{{"schema_version":1,"event_id":"{agent}-{seq}","agent_instance_id":"{agent}","source_seq":{seq},"occurred_at":"{at}","kind":"{kind}","payload":{payload}}}"#
+        )
+    }
+    fn append(root: &Path, agent: &str, text: &str) {
+        let dir = root.join(agent);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("events.jsonl")).unwrap();
+        f.write_all(text.as_bytes()).unwrap();
+    }
+    fn temp() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "agent-graph-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn only_appended_lines_are_read_and_a_torn_tail_waits() {
+        let root = temp();
+        append(&root, "a", &format!("{}\n", line("a", 1, "2026-01-01T00:00:00Z", "agent_started", "{}")));
+        let (mut store, mut outbox) = (Store::new(), Outbox::new(&root));
+        assert_eq!(store.scan(&mut outbox), 1);
+        let second = line("a", 2, "2026-01-01T00:00:01Z", "turn_started", "{}");
+        append(&root, "a", &second[..20]);
+        assert_eq!(store.scan(&mut outbox), 0, "half a line is not an event");
+        append(&root, "a", &format!("{}\n", &second[20..]));
+        assert_eq!(store.scan(&mut outbox), 1);
+        assert_eq!(store.live.nodes["a"].status, "running");
+        assert!(store.errors.is_empty());
+        assert_eq!(store.rebuilds, 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_late_outbox_rebuilds_the_replay_in_time_order() {
+        let root = temp();
+        append(&root, "a", &format!("{}\n", line("a", 1, "2026-01-01T00:00:05Z", "agent_started", "{}")));
+        let (mut store, mut outbox) = (Store::new(), Outbox::new(&root));
+        store.scan(&mut outbox);
+        append(&root, "b", &format!("{}\n", line("b", 1, "2026-01-01T00:00:01Z", "agent_started", "{}")));
+        store.scan(&mut outbox);
+        assert_eq!(store.rebuilds, 1);
+        assert_eq!(store.events[0].agent, "b");
+        assert_eq!(store.live.nodes.len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn duplicates_are_dropped_and_conflicts_keep_the_first_copy() {
+        let root = temp();
+        let first = line("a", 1, "2026-01-01T00:00:00Z", "agent_started", r#"{"task_label":"one"}"#);
+        let clash = line("a", 1, "2026-01-01T00:00:00Z", "agent_started", r#"{"task_label":"two"}"#);
+        append(&root, "a", &format!("{first}\n{first}\n{clash}\nnot json\n"));
+        let (mut store, mut outbox) = (Store::new(), Outbox::new(&root));
+        assert_eq!(store.scan(&mut outbox), 1);
+        assert_eq!(store.live.nodes["a"].label, "one");
+        assert_eq!(store.errors.len(), 2, "{:?}", store.errors);
+        assert_eq!(store.errors[0].line, 4);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_cursor_moves_forward_incrementally_and_back_by_replaying() {
+        let root = temp();
+        let lines: String = (1..=3)
+            .map(|i| {
+                format!(
+                    "{}\n",
+                    line(
+                        "a",
+                        i,
+                        &format!("2026-01-01T00:00:0{i}Z"),
+                        if i == 1 { "agent_started" } else { "turn_started" },
+                        "{}"
+                    )
+                )
+            })
+            .collect();
+        append(&root, "a", &lines);
+        let (mut store, mut outbox) = (Store::new(), Outbox::new(&root));
+        store.scan(&mut outbox);
+        let mut cursor = Cursor::default();
+        cursor.seek(&store, store.count_until("2026-01-01T00:00:01.000Z"));
+        assert_eq!(cursor.projection.nodes["a"].turns, 0);
+        cursor.seek(&store, 3);
+        assert_eq!(cursor.projection.nodes["a"].turns, 2);
+        cursor.seek(&store, 2);
+        assert_eq!(cursor.projection.nodes["a"].turns, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
