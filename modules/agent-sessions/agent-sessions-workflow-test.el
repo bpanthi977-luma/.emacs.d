@@ -339,5 +339,34 @@ plan, code, test, done"
       (delete-directory bin t)
       (delete-file log))))
 
+;; Not only workflows: every subcommand goes through `call'.
+(ert-deftest bp/agent-sessions-share-cli-prints-one-error-line ()
+  (let* ((bin (make-temp-file "share-cli-bin-" t))
+         (graph (make-temp-file "share-cli-graph-" nil ".dot" "digraph { a }"))
+         (process-environment
+          (append (list (concat "PATH=" bin ":" (getenv "PATH"))
+                        "EMACS_AGENT_SESSION_ID=terminal-1")
+                  process-environment))
+         (script (expand-file-name
+                  "bin/emacs-share"
+                  (file-name-directory (locate-library "agent-sessions")))))
+    (unwind-protect
+        (progn
+          ;; An Emacs that cannot be reached.
+          (with-temp-file (expand-file-name "emacsclient" bin)
+            (insert "#!/bin/sh\necho '*ERROR*: Database locked' >&2\nexit 1\n"))
+          (set-file-modes (expand-file-name "emacsclient" bin) #o755)
+          (dolist (args (list (list "file" graph)
+                              (list "link" "pr" "https://github.com/a/b/pull/1")
+                              (list "state" "DONE")
+                              (list "workflow" "--name" "x" "--state" "a")))
+            (with-temp-buffer
+              (should (= 1 (apply #'call-process script nil t nil args)))
+              (should (equal "emacs-share: could not reach Emacs: \
+*ERROR*: Database locked\n"
+                             (buffer-string))))))
+      (delete-directory bin t)
+      (delete-file graph))))
+
 (provide 'agent-sessions-workflow-test)
 ;;; agent-sessions-workflow-test.el ends here
