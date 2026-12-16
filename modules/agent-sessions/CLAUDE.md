@@ -693,10 +693,21 @@ prints rather than done quietly.
 
 **The dashboard needed almost nothing.** A worker records its coordinator in the
 same `:branched-from` slot a `b`-branch uses, so the existing nesting renders it
-under its parent (same worktree) or tags it `↳ from …` (elsewhere), and its task
-becomes the row's title override. The only addition is the `✉N` badge, which
-reads the in-memory mailbox — the render path stays off the database, as the
-rule above requires.
+under its parent, and its task becomes the row's title override. The only
+addition is the `✉N` badge, which reads the in-memory mailbox — the render path
+stays off the database, as the rule above requires.
+
+**A child is grouped where its parent is, not where it runs.** Nesting happens
+inside one worktree (or folder) group, so a worker spawned into another
+worktree used to sit under that worktree with `↳ from …`, apart from the agent
+that started it. That is the common case for orchestration, and the parent is
+what the user looks for. `--place-children` therefore gives every child with a
+live parent a `:group-session`, its topmost live ancestor's session, and the
+repo, worktree and folder grouping read that instead of the child's own. The
+row still describes the child; in the worktree view, where rows carry no
+worktree column, a child running elsewhere names its own worktree (`@name`).
+`↳ from …` now appears only when the parent is not running. The copy is per
+render and never written back to the registry.
 
 **The skill is a stub; the guide ships with the tool.** `/orca` (and `/orca
 --main`) tell an agent when to engage and to run `emacs-agent guide [--main]`;

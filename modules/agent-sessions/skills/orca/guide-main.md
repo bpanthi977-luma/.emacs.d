@@ -358,9 +358,8 @@ emacs-agent send --to <address> --from ~/agents/reviewer --subject "..."
 ## What the human sees, and what they can do
 
 - Every worker is a row in the dashboard, titled with the `--title` you gave it
-  (or the first line of the task). The dashboard groups rows by repo and
-  worktree, so a worker in *your* worktree is indented under your row, while one
-  in another worktree appears under that worktree with `↳ from <you>`.
+  (or the first line of the task). It is indented under your row, even when it
+  runs in another worktree (the row then names that worktree as `@name`).
 - `✉N` on a row means that agent has N unread messages waiting.
 - The human can jump into any worker's terminal (`RET`) and talk to it directly.
   So a worker may have been redirected by them without telling you — if a report
