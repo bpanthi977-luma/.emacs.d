@@ -742,6 +742,7 @@ same terminal (Claude's /clear) ends the old invocation and adopts the new."
                         (not (equal (plist-get prepared :session_id)
                                     agent-session-id)))))
       (when (and prepared bp/agent-graph--worker-started)
+        (bp/agent-graph--end-subagents "conversation_replaced")
         (bp/agent-graph--control-record
          "invocation_ended"
          (append (bp/agent-graph--worker-child prepared)
@@ -800,13 +801,88 @@ than reopening a wait that is already over."
                    (target . ((command . "emacs-agent") (operation . ,operation)))
                    (evidence . "agent_hook"))))))))
 
+(defvar-local bp/agent-graph--subagents nil
+  "Hash of a native subagent's own id to its graph identity, for this terminal.
+Each value is a plist with :child_instance_id and, once over, :ended.")
+
+(defun bp/agent-graph--subagent (prepared agent-type payload)
+  "Return the subject payload for the native subagent PAYLOAD comes from.
+Return nil for the conversation's own hooks.  Claude and Codex both name the
+subagent in `agent_id' on its hooks, Claude also on SubagentStart and
+SubagentStop.  The first hook seen from it is the evidence that the
+conversation PREPARED started it, so that hook records the spawn and the
+start.  Codex reports no start or stop of its own, so a subagent there appears
+at its first tool call.  The node gets no terminal or session id: both belong
+to the conversation, and replay resolves them to whoever claims them."
+  (when-let* ((agent-id (and (hash-table-p payload)
+                             (bp/agent-graph--bounded (gethash "agent_id" payload) 128))))
+    (let* ((table (or bp/agent-graph--subagents
+                      (setq-local bp/agent-graph--subagents
+                                  (make-hash-table :test 'equal))))
+           (known (gethash agent-id table)))
+      (unless known
+        (let* ((parent (plist-get prepared :child_instance_id))
+               (root (or (plist-get prepared :root_trace_id) parent))
+               (child (bp/agent-graph--uuid))
+               (type (format "%s" agent-type))
+               (label (bp/agent-graph--bounded
+                       (format "%s subagent"
+                               (or (bp/agent-graph--bounded
+                                    (gethash "agent_type" payload) 80)
+                                   type))))
+               (common `((subject_instance_id . ,parent)
+                         (parent_instance_id . ,parent)
+                         (root_trace_id . ,root)
+                         (spawn_id . ,(concat "native-" agent-id))
+                         (child_instance_id . ,child)
+                         (spawner . ,(concat type "-subagent"))
+                         (runtime_type . ,type) (label . ,label)
+                         (cwd . ,(plist-get prepared :worktree)))))
+          (setq known (list :child_instance_id child))
+          (puthash agent-id known table)
+          (bp/agent-graph--control-record "spawn_requested" common)
+          (bp/agent-graph--control-record
+           "spawn_role" (cons '(relation . "child") common))
+          (bp/agent-graph--control-record
+           "agent_started"
+           `((subject_instance_id . ,child) (parent_instance_id . ,parent)
+             (root_trace_id . ,root) (spawn_id . ,(concat "native-" agent-id))
+             (runtime_type . ,type) (role . "subagent") (label . ,label)
+             (native_agent_id . ,agent-id)
+             (cwd . ,(plist-get prepared :worktree))
+             (evidence . "agent_hook")))))
+      (unless (plist-get known :ended)
+        `((subject_instance_id . ,(plist-get known :child_instance_id))
+          (parent_instance_id . ,(plist-get prepared :child_instance_id))
+          (root_trace_id . ,(or (plist-get prepared :root_trace_id)
+                                (plist-get prepared :child_instance_id))))))))
+
+(defun bp/agent-graph--end-subagent (agent-id kind reason)
+  "Record KIND (an end) with REASON for native subagent AGENT-ID, once."
+  (when-let* ((table bp/agent-graph--subagents)
+              (known (gethash agent-id table))
+              ((not (plist-get known :ended))))
+    (puthash agent-id (plist-put known :ended t) table)
+    (bp/agent-graph--control-record
+     kind `((subject_instance_id . ,(plist-get known :child_instance_id))
+            (reason . ,reason) (evidence . "agent_hook")))))
+
+(defun bp/agent-graph--end-subagents (reason)
+  "Mark this terminal's unfinished native subagents unknown, for REASON.
+Their conversation is gone, so they are too, but nothing reported their end."
+  (when bp/agent-graph--subagents
+    (dolist (agent-id (hash-table-keys bp/agent-graph--subagents))
+      (bp/agent-graph--end-subagent agent-id "invocation_unknown" reason))
+    (setq-local bp/agent-graph--subagents nil)))
+
 (defun bp/agent-graph-worker-hook
     (buffer agent-type event-name agent-session-id &optional payload)
   "Record what a Claude or Codex agent's own hook in BUFFER proves.
 Its first hook of any AGENT-TYPE EVENT-NAME but SessionEnd is the evidence
 that the prepared child, or an adopted conversation, started; a SessionEnd
 after that, that it ended.  A started agent's tool hooks, in the parsed
-PAYLOAD, also show when it waits on `emacs-agent'.  Turn events are not
+PAYLOAD, also show when it waits on `emacs-agent', and its hooks name the
+native subagents it starts (see `bp/agent-graph--subagent').  Turn events are not
 mapped: hooks arrive unordered, and replaying them as status would invent
 sequences that never happened.  A Pi agent's producer owns its own journal,
 so this records nothing for it."
@@ -836,13 +912,25 @@ so this records nothing for it."
                      ;; An adopted identity ends only with its own conversation.
                      (or (not (plist-get prepared :adopted))
                          (equal (plist-get prepared :session_id) agent-session-id)))
+                (bp/agent-graph--end-subagents "conversation_ended")
                 (bp/agent-graph--control-record
                  "invocation_ended"
                  (append (bp/agent-graph--worker-child prepared)
                          '((reason . "agent_session_end") (evidence . "agent_hook"))))))
               (when bp/agent-graph--worker-started
-                (bp/agent-graph--tool-hook
-                 (bp/agent-graph--worker-child prepared) event-name payload))))))
+                (let* ((agent-id (and (hash-table-p payload)
+                                      (bp/agent-graph--bounded
+                                       (gethash "agent_id" payload) 128)))
+                       ;; A hook from a finished subagent has no subject: it
+                       ;; must not be taken for the conversation's own.
+                       (subject (if agent-id
+                                    (bp/agent-graph--subagent prepared agent-type payload)
+                                  (bp/agent-graph--worker-child prepared))))
+                  (when subject
+                    (bp/agent-graph--tool-hook subject event-name payload))
+                  (when (and agent-id (equal event-name "SubagentStop"))
+                    (bp/agent-graph--end-subagent
+                     agent-id "invocation_ended" "subagent_stop"))))))))
     (error
      (bp/agent-graph--diagnose "Worker hook metadata failed: %s\n"
                                (error-message-string failure)))))
@@ -945,6 +1033,7 @@ shell outside the Emacs process handle, so its native pid determines liveness."
                         (and (integerp pid) (> pid 0) (process-attributes pid)))
                     (and process (process-live-p process)))))
             (setq-local bp/agent-graph--worker-terminal-noted t)
+            (bp/agent-graph--end-subagents "terminal_closed")
             (when process
               (process-put process 'bp/agent-graph-worker-ended t))
             (bp/agent-graph--note-worker-terminal

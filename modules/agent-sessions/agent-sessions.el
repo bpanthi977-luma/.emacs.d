@@ -9363,10 +9363,11 @@ installation is a copy, and uninstallation a delete."
 
 (defcustom bp/agent-sessions-claude-hook-events
   '("SessionStart" "SessionEnd" "UserPromptSubmit" "Stop" "StopFailure"
-    "SubagentStop" "TeammateIdle"
+    "SubagentStart" "SubagentStop" "TeammateIdle"
     ("PreToolUse" . "*") ("PostToolUse" . "*") ("PermissionRequest" . "*"))
   "Claude hook events to forward to the dashboard.
 Each item is either an event name, or (EVENT . MATCHER) for tool-scoped events.
+`SubagentStart' and `SubagentStop' bound a native subagent in the agent graph.
 `SessionEnd' earns its place by closing the session's log row the moment the
 agent exits, so `R' can offer it back while its terminal is still sitting
 there at a shell prompt.  Codex has no equivalent event; there the end is
