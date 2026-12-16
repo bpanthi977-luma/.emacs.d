@@ -572,22 +572,52 @@ nothing is inferred when the record is missing."
 
 (defvar bp/agent-sessions--extra-terminal-env)
 (defvar bp/agent-session-id)
+(defvar bp/agent-session-id->buffer)
+
+(defvar-local bp/agent-graph--worker-identity nil
+  "The exact prepared identity for an Orca worker in this terminal buffer.")
+(defvar-local bp/agent-graph--worker-terminal-noted nil
+  "Non-nil after this worker's terminal lifecycle event was attempted.")
+(defvar-local bp/agent-graph--worker-started nil
+  "Non-nil once a non-Pi worker's own hook proved its agent started.")
+(defvar-local bp/agent-graph--worker-process nil
+  "The terminal process watched for this worker.
+Kept because `get-buffer-process' may no longer return it while the buffer
+is being killed (ghostel), and its sentinel must then know the end is noted.")
+
+(defun bp/agent-graph--terminal-conversation (terminal-id)
+  "Return the graph instance of the Claude or Codex conversation in TERMINAL-ID.
+Only a conversation whose own hook has already fired counts, since that hook is
+what put its start record, naming TERMINAL-ID, in the control journal.  Pi is
+left out: its producer's id reaches `emacs-agent' through the environment, and
+a Pi without a producer has no start record at all."
+  (when-let* ((buffer (and (stringp terminal-id)
+                           (gethash terminal-id bp/agent-session-id->buffer)))
+              ((buffer-live-p buffer)))
+    (with-current-buffer buffer
+      (let ((identity bp/agent-graph--worker-identity))
+        (and identity bp/agent-graph--worker-started
+             (member (plist-get identity :agent_type) '("claude" "codex"))
+             (plist-get identity :child_instance_id))))))
 
 (defun bp/agent-graph--prepare-worker
     (terminal-id agent-type worktree title &optional graph-parent)
   "Journal an Orca worker's identity before its terminal exists.
 GRAPH-PARENT is the spawning agent's own AGENT_GRAPH_INSTANCE_ID, when the
-caller has one.  It is the only source of a causal parent: it must name an
-agent with a start record in its own journal (or, for Claude and Codex, in
-this Emacs's observation of its first hook) whose terminal is TERMINAL-ID.
-Otherwise preparation is refused (nil, with a diagnostic) and the worker
-starts with no graph identity, never with a substitute parent.  Without
-GRAPH-PARENT the worker is its own root, and the coordinator TERMINAL-ID is
-kept only as a reference that replay may show as inferred ancestry."
+caller has one.  Without it, the Claude or Codex conversation running in the
+spawning terminal TERMINAL-ID stands in: Emacs gave it its graph id, so only
+Emacs can name it (see `bp/agent-graph--terminal-conversation').  Either way
+the parent must have a start record in its own journal (or, for Claude and
+Codex, in this Emacs's observation of its first hook) whose terminal is
+TERMINAL-ID.  Otherwise preparation is refused (nil, with a diagnostic) and the
+worker starts with no graph identity, never with a substitute parent.  With
+no parent the worker is its own root, and the coordinator TERMINAL-ID is kept
+only as a reference that replay may show as inferred ancestry."
   (condition-case failure
-      (let* ((explicit (and (stringp graph-parent)
-                            (not (string-empty-p graph-parent))
-                            graph-parent))
+      (let* ((explicit (or (and (stringp graph-parent)
+                                (not (string-empty-p graph-parent))
+                                graph-parent)
+                           (bp/agent-graph--terminal-conversation terminal-id)))
              (start (and explicit (bp/agent-graph--parent-start explicit)))
              (parent-terminal (alist-get 'terminal_id start))
              (parent-root (and start (or (alist-get 'root_trace_id start) explicit)))
@@ -678,17 +708,6 @@ so: a Pi child through its producer, Claude and Codex through their first hook."
              (if failure
                  `((exit_code . 1) (error . ,(bp/agent-graph--bounded failure 200)))
                `((terminal_id . ,terminal-id)))))))
-
-(defvar-local bp/agent-graph--worker-identity nil
-  "The exact prepared identity for an Orca worker in this terminal buffer.")
-(defvar-local bp/agent-graph--worker-terminal-noted nil
-  "Non-nil after this worker's terminal lifecycle event was attempted.")
-(defvar-local bp/agent-graph--worker-started nil
-  "Non-nil once a non-Pi worker's own hook proved its agent started.")
-(defvar-local bp/agent-graph--worker-process nil
-  "The terminal process watched for this worker.
-Kept because `get-buffer-process' may no longer return it while the buffer
-is being killed (ghostel), and its sentinel must then know the end is noted.")
 
 (defvar bp/agent-session-title-override)
 (defvar bp/agent-session-title)

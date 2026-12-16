@@ -234,9 +234,10 @@ case "$verb" in
       from=$(mailbox_path "$from") || exit 1
       claim_mailbox "$from" "spawning a worker for this mailbox"
     fi
-    # The caller's own graph identity is the only evidence of a spawn edge.
-    # Codex runs commands in a shared daemon whose environment belongs to
-    # whichever terminal started it, so its inherited id names someone else.
+    # The caller's own graph identity, when its producer set one.  Codex runs
+    # commands in a shared daemon whose environment belongs to whichever
+    # terminal started it, so its inherited id names someone else; Emacs then
+    # finds the conversation it observed in the caller's terminal instead.
     graph_parent=${AGENT_GRAPH_INSTANCE_ID:-}
     if [ -n "${CODEX_THREAD_ID:-}" ]; then graph_parent=; fi
     out=$(call "(bp/agent-orchestration-spawn \"$(esc "$EMACS_AGENT_SESSION_ID")\" \"$(esc "$type_")\" \"$(esc "$worktree")\" \"$(esc "$task")\" \"$(esc "$title")\" \"$(esc "$model")\" \"$(esc "$from")\" \"$(esc "$graph_parent")\")")

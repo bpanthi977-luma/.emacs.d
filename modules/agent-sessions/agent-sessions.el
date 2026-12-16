@@ -8063,8 +8063,10 @@ FROM, when non-empty, is a mailbox COORDINATOR-ID holds the lock on: the worker
 then reports to that mailbox instead of to COORDINATOR-ID's terminal, so its
 reports reach whichever conversation plays the role when they arrive.  It is
 still nested under COORDINATOR-ID's terminal in the dashboard.
-GRAPH-PARENT, when non-empty, is the caller's own AGENT_GRAPH_INSTANCE_ID: the
-only evidence that lets the agent graph draw a spawn edge to the worker.
+GRAPH-PARENT, when non-empty, is the caller's own AGENT_GRAPH_INSTANCE_ID.
+Without it, the agent graph takes the parent from the Claude or Codex
+conversation it observed in COORDINATOR-ID's terminal, if any; see
+`bp/agent-graph--prepare-worker'.
 Returns a string to print.  WORKTREE must already exist: allocating checkouts
 is the orchestrator's job, not this package's, so that nothing here can leave a
 stray worktree or branch behind."
