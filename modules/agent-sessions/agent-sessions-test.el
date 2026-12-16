@@ -310,6 +310,70 @@ with `bp/agent-sessions-states'.  `state --help' is help, not a state."
       (should (equal pending consumed))
       (should refreshed))))
 
+(ert-deftest bp/agent-orchestration-pi-steer-mail-follows-codex-rule ()
+  (let* ((id "terminal")
+         (status (bp/agent-orchestration-test--message "status" "progress"))
+         (question (bp/agent-orchestration-test--message "question" "decision"))
+         (session (list :status 'running :agent-type "pi"))
+         (bp/agent-orchestration--mail (make-hash-table :test 'equal))
+         (file (make-temp-file "pi-steer-test-")))
+    (unwind-protect
+        (cl-letf (((symbol-function 'bp/agent-sessions--session-for-id)
+                   (lambda (_) session)))
+          (delete-file file)
+          ;; Status alone waits for the end of the turn.
+          (puthash id (list status) bp/agent-orchestration--mail)
+          (should-not (bp/agent-orchestration-pi-steer-mail id file))
+          (should-not (file-exists-p file))
+          ;; A question steers, carrying the earlier status with it, in order.
+          (puthash id (list status question) bp/agent-orchestration--mail)
+          (should (bp/agent-orchestration-pi-steer-mail id file))
+          (let ((json (json-read-file file)))
+            (should (equal ["test-progress" "test-decision"]
+                           (alist-get 'ids json)))
+            (should (string-match-p "progress\\(.\\|\n\\)*decision"
+                                    (alist-get 'text json))))
+          ;; Nothing is consumed until the extension confirms.
+          (should-not (plist-get status :read))
+          (should-not (plist-get question :read)))
+      (when (file-exists-p file) (delete-file file)))))
+
+(ert-deftest bp/agent-orchestration-pi-steer-mail-only-for-pi ()
+  (let* ((id "terminal")
+         (question (bp/agent-orchestration-test--message "question" "decision"))
+         (session (list :status 'running :agent-type "codex"))
+         (bp/agent-orchestration--mail (make-hash-table :test 'equal))
+         (file (make-temp-name (expand-file-name "pi-steer-test-"
+                                                 temporary-file-directory))))
+    (puthash id (list question) bp/agent-orchestration--mail)
+    (cl-letf (((symbol-function 'bp/agent-sessions--session-for-id)
+               (lambda (_) session)))
+      (should-not (bp/agent-orchestration-pi-steer-mail id file))
+      (should-not (file-exists-p file)))))
+
+(ert-deftest bp/agent-orchestration-pi-steered-consumes-only-named-unread ()
+  (let* ((id "terminal")
+         (status (bp/agent-orchestration-test--message "status" "progress"))
+         (question (bp/agent-orchestration-test--message "question" "decision"))
+         (later (bp/agent-orchestration-test--message "answer" "later"))
+         (bp/agent-orchestration--mail (make-hash-table :test 'equal))
+         consumed delivered)
+    (puthash id (list status question later) bp/agent-orchestration--mail)
+    (cl-letf (((symbol-function 'bp/agent-orchestration--consume)
+               (lambda (messages)
+                 (dolist (m messages) (plist-put m :read t))
+                 (setq consumed messages)))
+              ((symbol-function 'bp/agent-graph-mail-delivered)
+               (lambda (messages) (setq delivered messages)))
+              ((symbol-function 'bp/agent-sessions--refresh-if-visible) #'ignore))
+      ;; The status was read by other means after the steer was prepared.
+      (plist-put status :read t)
+      (should (= 1 (bp/agent-orchestration-pi-steered
+                    id '("test-progress" "test-decision"))))
+      (should (equal (list question) consumed))
+      (should (equal (list question) delivered))
+      (should-not (plist-get later :read)))))
+
 (ert-deftest bp/agent-orchestration-failed-native-queue-leaves-mail-unread ()
   (let* ((id "terminal")
          (question (bp/agent-orchestration-test--message "question" "decision"))
