@@ -105,6 +105,13 @@ session's identity becomes known, and dropped for a terminal when it is killed
 (defvar bp/agent-orchestration--counter 0
   "Source of message and brief ids within this Emacs.")
 
+(defvar bp/agent-orchestration--closed nil
+  "Closed workers by parent agent session id, or nil before the first load.
+A hash table from parent session id to the session-log rows (plists, as
+`bp/agent-sessions--log-rows' returns them) of the workers closed under it,
+oldest first.  The working copy the render path reads; it is reloaded where
+the log changes, never by a render.")
+
 (defvar-local bp/agent-orchestration-coordinator nil
   "Terminal id of the agent that spawned this one, when it was spawned by one.
 Set on the worker's buffer at spawn, which is what `emacs-agent list' reads to
@@ -286,6 +293,9 @@ Populates the cache on first use; `bp/agent-sessions-refresh' clears it."
     (when (eq bp/agent-sessions--last-focused-buffer (current-buffer))
       (setq bp/agent-sessions--last-focused-buffer nil))
     (bp/agent-sessions--log-close-buffer)
+    ;; A resumed worker ending again may change which of its rows is latest.
+    (when bp/agent-orchestration--closed
+      (bp/agent-orchestration--closed-reload))
     (remhash bp/agent-session-id bp/agent-session-id->buffer)
     (remhash bp/agent-session-id bp/agent-sessions)
     (remhash bp/agent-session-id bp/agent-orchestration--mail)
@@ -1304,13 +1314,15 @@ once."
       (unless (gethash (plist-get e :id) parent-of)
         (push e roots)))
     (setq roots (nreverse roots))
-    (let ((visited (make-hash-table :test 'equal)))
+    (let ((visited (make-hash-table :test 'equal))
+          (live (bp/agent-orchestration--live-agent-sids)))
       (cl-labels ((emit (e depth nested)
                     (unless (gethash (plist-get e :id) visited)
                       (puthash (plist-get e :id) t visited)
                       (bp/agent-sessions--insert-session e depth nested)
                       (dolist (c (reverse (gethash (plist-get e :id) children)))
-                        (emit c (1+ depth) t)))))
+                        (emit c (1+ depth) t))
+                      (bp/agent-orchestration--insert-closed e depth live))))
         (dolist (r roots) (emit r 0 nil))
         ;; Safety net: any entry not reached from a root (e.g. a mutual cycle)
         ;; still renders, at top level.
@@ -1772,6 +1784,7 @@ caller goes through here rather than touching `bp/agent-sessions--db'."
         (bp/agent-sessions--db-migrate db))
       (setq bp/agent-sessions--db db)
       (bp/agent-sessions--db-reap db)
+      (bp/agent-orchestration--closed-reload)
       db)))
 
 ;; Re-run the schema against an already-open handle, so *loading* this file
@@ -5096,7 +5109,7 @@ same path under another session by magit's parent chain."
      1)
     ('bp/agent-session-row 2)
     ((or 'bp/agent-session-file 'bp/agent-session-link
-         'bp/agent-session-workflow
+         'bp/agent-session-workflow 'bp/agent-session-closed-group
          'bp/agent-session-lock 'bp/agent-session-lock-wait)
      3)
     (_ parent-depth)))
@@ -5248,7 +5261,8 @@ looping behaviour everywhere else in Emacs is left alone."
 (defun bp/agent-sessions-jump ()
   "Act on the thing at point.
 On a session row, pop to its terminal.  Open a shared file or external link
-and clear its highlight.  On a workflow line, show its graph.  On a pending mailbox, start an agent on it.  On a worktree or repo heading, open project.el's
+and clear its highlight.  On a workflow line, show its graph.  On a pending mailbox, start an agent on it.
+On a closed worker, resume it as its parent's worker again.  On a worktree or repo heading, open project.el's
 dispatch menu in that directory (see `bp/agent-sessions--switch-project')."
   (interactive)
   (cond
@@ -5269,6 +5283,12 @@ dispatch menu in that directory (see `bp/agent-sessions--switch-project')."
              (message "No session at point."))))
         ('bp/agent-mailbox-row
          (bp/agent-mailboxes-start (oref section value)))
+        ('bp/agent-session-closed-row
+         (if-let ((row (bp/agent-orchestration--closed-row-at-point)))
+             (bp/agent-orchestration-resume-closed row)
+           (message "That closed agent is no longer in the log.")))
+        ('bp/agent-session-closed-group
+         (magit-section-toggle section))
         ((or 'bp/agent-session-worktree 'bp/agent-session-repo)
          (let* ((value (oref section value))
                 (dir (or (plist-get value :path) (plist-get value :root))))
@@ -6391,6 +6411,7 @@ one anyway."
               "?")
             (pcase (plist-get row :reason)
               ("killed" "you closed it")
+              ("closed" "its coordinator closed it")
               ("agent-exit" "agent exited")
               ("superseded" "replaced in its terminal")
               ("emacs-exit" "Emacs quit")
@@ -8454,6 +8475,203 @@ wait is just a check repeated until one returns something."
                     (or (plist-get entry :title) "")
                     (if (> unread 0) (format "  (%d unread for it)" unread) ""))))
         mine "")))))
+
+;;;; Closing workers
+;; `emacs-agent close' lets a coordinator end a worker it started: the worker's
+;; terminal is killed, which ends its agent, and its log row is closed as
+;; `closed' instead of `killed'.  The dashboard then lists it in a folded
+;; "closed agents" section under its parent, where `RET' resumes it.  The list
+;; is read from the session log, the one record that outlives the terminal; see
+;; "Closing workers" in CLAUDE.md.
+
+(defun bp/agent-orchestration--closed-reload ()
+  "Reload `bp/agent-orchestration--closed' from the session log.
+A row counts while it is its session's latest: resuming a closed worker logs a
+newer row, which takes it off the list."
+  (when (sqlitep bp/agent-sessions--db)
+    (let ((table (make-hash-table :test 'equal)))
+      (dolist (r (sqlite-select
+                  bp/agent-sessions--db
+                  "SELECT a.agent_sid, a.agent_type, a.worktree, a.label, a.title,
+                          a.parent_sid, a.parent_label, a.closed_at
+                     FROM sessions a
+                    WHERE a.close_reason = 'closed'
+                      AND a.parent_sid IS NOT NULL
+                      AND a.agent_sid IS NOT NULL AND a.agent_type IS NOT NULL
+                      AND NOT EXISTS (SELECT 1 FROM sessions b
+                                       WHERE b.agent_sid = a.agent_sid
+                                         AND b.id > a.id)
+                    ORDER BY a.closed_at DESC, a.id DESC"))
+        (pcase-let ((`(,sid ,type ,worktree ,label ,title ,psid ,plabel ,closed) r))
+          (push (list :agent-sid sid :agent-type type :worktree worktree
+                      :label label :title title
+                      :branched-from (cons psid plabel)
+                      :closed-at closed :reason "closed")
+                (gethash psid table))))
+      (setq bp/agent-orchestration--closed table))))
+
+;; Opening the database loads the working copy; this covers a reload into an
+;; Emacs whose database is already open, which `--db' would never reopen.
+(when (sqlitep bp/agent-sessions--db)
+  (bp/agent-orchestration--closed-reload))
+
+(defun bp/agent-orchestration--coordinates-p (caller-id caller buf)
+  "Non-nil when terminal CALLER-ID (session CALLER) started the worker in BUF.
+The worker's coordinator is the terminal that spawned or revived it.  A
+coordinator that was itself restored since has a new terminal id, so its
+durable session id is accepted too, but only for a worker: a session forked
+with `b' also records a parent, and its user, not that parent, started it."
+  (let ((coordinator (buffer-local-value 'bp/agent-orchestration-coordinator buf))
+        (parent-sid (car (buffer-local-value 'bp/agent-session--branched-from buf)))
+        (caller-sid (plist-get caller :agent-session-id)))
+    (and coordinator
+         (or (equal coordinator caller-id)
+             (and parent-sid caller-sid (equal parent-sid caller-sid))))))
+
+(defun bp/agent-orchestration--live-target (address)
+  "Resolve ADDRESS to (TERMINAL-ID SESSION) of a running terminal, or nil.
+ADDRESS is a terminal id, agent session id or `agent-session:' link, as for
+`send'; unlike `send', a target that is not running is not revived."
+  (or (when-let ((session (bp/agent-sessions--session-for-id address)))
+        (list address session))
+      (when-let ((link (bp/agent-orchestration--link-recipient address)))
+        (bp/agent-orchestration--live-session-recipient
+         (plist-get link :agent-session-id)))
+      (bp/agent-orchestration--live-session-recipient address)))
+
+(defun bp/agent-orchestration-close (caller-id target)
+  "Close worker TARGET on behalf of its coordinator CALLER-ID.
+Kills the worker's terminal, ending its agent, and records the ending as
+`closed', so the dashboard lists it under CALLER-ID's closed agents.  Returns a
+string to print; failures start with something other than \"Closed\"."
+  (let* ((caller (bp/agent-sessions--session-for-id caller-id))
+         (target (and target (string-trim target)))
+         (resolved (and caller target (not (string-empty-p target))
+                        (bp/agent-orchestration--live-target target)))
+         (worker-id (car resolved))
+         (worker (cadr resolved))
+         (buf (plist-get worker :buffer)))
+    (cond
+     ((null caller)
+      (format "No Emacs terminal registered for session id %s" caller-id))
+     ((or (null target) (string-empty-p target))
+      "close needs --to WORKER (a terminal id, agent session id or agent-session: link)")
+     ((not (buffer-live-p buf))
+      (format "No running agent at %s; nothing to close" target))
+     ((equal worker-id caller-id) "An agent cannot close itself")
+     ((not (bp/agent-orchestration--coordinates-p caller-id caller buf))
+      (format "%s is not your worker; only the agent that started it may close it"
+              worker-id))
+     (t
+      (let ((label (bp/agent-sessions--session-short-label worker))
+            (sid (plist-get worker :agent-session-id)))
+        ;; The terminal's latest row, open or already ended by `agent-exit':
+        ;; either way it is this worker's last session, and closing is how it
+        ;; ended as far as the coordinator is concerned.
+        (when (sqlitep (bp/agent-sessions--db))
+          (sqlite-execute
+           bp/agent-sessions--db
+           "UPDATE sessions SET close_reason = 'closed',
+                                closed_at = COALESCE(closed_at, ?)
+             WHERE id = (SELECT id FROM sessions WHERE emacs_sid = ?
+                          ORDER BY id DESC LIMIT 1)"
+           (list (bp/agent-sessions--now) worker-id)))
+        ;; A plain `kill-buffer' like `k', minus the running-process prompt:
+        ;; the caller is an agent, and nobody is there to answer it.
+        (let ((kill-buffer-query-functions nil))
+          (kill-buffer buf))
+        (bp/agent-orchestration--closed-reload)
+        (bp/agent-sessions--refresh-if-visible)
+        (if sid
+            (format "Closed %s (%s); it is listed under your closed agents, where RET resumes it"
+                    worker-id label)
+          (format "Closed %s (%s); it never started an agent session, so it cannot be resumed"
+                  worker-id label)))))))
+
+(defun bp/agent-orchestration--live-agent-sids ()
+  "A set of the agent session ids running in a live terminal right now.
+Includes a resumed session whose first hook has not fired yet."
+  (let ((live (make-hash-table :test 'equal)))
+    (maphash (lambda (_id session)
+               (when (buffer-live-p (plist-get session :buffer))
+                 (when-let ((sid (plist-get session :agent-session-id)))
+                   (puthash sid t live))))
+             bp/agent-sessions)
+    (maphash (lambda (_id buf)
+               (when-let ((sid (and (buffer-live-p buf)
+                                    (buffer-local-value
+                                     'bp/agent-session--resuming-session-id buf))))
+                 (puthash sid t live)))
+             bp/agent-session-id->buffer)
+    live))
+
+(defun bp/agent-orchestration--closed-rows (parent-sid live)
+  "PARENT-SID's closed workers, minus those whose session is in LIVE."
+  (and parent-sid bp/agent-orchestration--closed
+       (seq-remove (lambda (row) (gethash (plist-get row :agent-sid) live))
+                   (gethash parent-sid bp/agent-orchestration--closed))))
+
+(defun bp/agent-orchestration--insert-closed (entry depth live)
+  "Insert the folded closed-agents section for ENTRY's closed workers.
+DEPTH is ENTRY's nesting depth; the section sits where its live workers do,
+one level in.  LIVE is `bp/agent-orchestration--live-agent-sids'."
+  (let* ((parent-sid (plist-get (plist-get entry :session) :agent-session-id))
+         (rows (bp/agent-orchestration--closed-rows parent-sid live)))
+    (when rows
+      (let ((indent (concat "    " (make-string (* 2 (1+ depth)) ?\s))))
+        (magit-insert-section (bp/agent-session-closed-group parent-sid t)
+          (magit-insert-heading
+            (propertize (format "%s  closed agents (%d)\n" indent (length rows))
+                        'font-lock-face 'shadow))
+          (dolist (row rows)
+            (magit-insert-section (bp/agent-session-closed-row
+                                   (plist-get row :agent-sid))
+              (insert
+               (propertize
+                (concat indent "    "
+                        (when bp/agent-sessions-group-by-folder
+                          (format (format "%%-%ds"
+                                          bp/agent-sessions--worktree-column-width)
+                                  (file-name-nondirectory
+                                   (directory-file-name
+                                    (or (plist-get row :worktree) "")))))
+                        (format "%-7s %-16s " (plist-get row :agent-type) "closed")
+                        (or (plist-get row :title) (plist-get row :label) "")
+                        (format "  closed %s\n"
+                                (format-time-string
+                                 "%b %e %H:%M"
+                                 (seconds-to-time (plist-get row :closed-at)))))
+                'font-lock-face 'shadow)))))))))
+
+(defun bp/agent-orchestration--closed-row-at-point ()
+  "Return the session-log row of the closed worker at point, or nil."
+  (let ((section (magit-current-section)))
+    (when (and section (eq (oref section type) 'bp/agent-session-closed-row))
+      (let ((sid (oref section value))
+            (parent (oref (oref section parent) value)))
+        (seq-find (lambda (row) (equal (plist-get row :agent-sid) sid))
+                  (and bp/agent-orchestration--closed
+                       (gethash parent bp/agent-orchestration--closed)))))))
+
+(defun bp/agent-orchestration-resume-closed (row)
+  "Resume the closed worker logged as ROW, as its parent's worker again.
+When the parent is running, the worker gets it back as coordinator, so its
+reports reach it as they did before the close.  Returns the terminal buffer."
+  (let* ((parent-sid (car (plist-get row :branched-from)))
+         (parent (and parent-sid
+                      (bp/agent-orchestration--live-session-recipient parent-sid)))
+         (parent-id (car parent))
+         (buf (if parent-id
+                  (let ((bp/agent-sessions--extra-terminal-env
+                         (list "EMACS_AGENT_ROLE=worker"
+                               (format "EMACS_AGENT_COORDINATOR=%s" parent-id))))
+                    (bp/agent-sessions--restore-row row))
+                (bp/agent-sessions--restore-row row))))
+    (when (and parent-id (bufferp buf) (buffer-live-p buf))
+      (bp/agent-orchestration--mark-worker buf parent-id (cadr parent) nil))
+    (bp/agent-orchestration--closed-reload)
+    (bp/agent-sessions--refresh-if-visible)
+    buf))
 
 (defun bp/agent-orchestration-worktrees (id)
   "List the worktrees of ID's repo with what is running in each.

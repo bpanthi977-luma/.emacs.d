@@ -8,9 +8,13 @@
 #                             [--timeout SECONDS] [--interval SECONDS]
 #   emacs-agent check [--mailbox DIR] [--peek]
 #   emacs-agent wait [--mailbox DIR] [--timeout SECONDS] [--interval SECONDS]
+#   emacs-agent close --to WORKER
 #   emacs-agent list
 #   emacs-agent worktrees
 #   emacs-agent guide [--main]
+#
+# close ends a worker you started: its agent and terminal.  The dashboard
+# lists it under you as a closed agent, where RET resumes it.
 #
 # TYPE is status (the default), question (the sender waits on a reply; the
 # default for send-and-wait) or answer.  Any mail ends a wait.
@@ -36,7 +40,7 @@ set -u
 selfdir=$(cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P) || selfdir=""
 
 usage() {
-  sed -n '3,22p' "$0" | sed -e 's/^# \{0,1\}//'
+  sed -n '3,26p' "$0" | sed -e 's/^# \{0,1\}//'
 }
 
 die() { echo "emacs-agent: $1" >&2; exit 1; }
@@ -285,6 +289,13 @@ case "$verb" in
       claim_mailbox "$mailbox" "listening on this mailbox"
     fi
     poll "$timeout" "$interval"
+    ;;
+
+  close)
+    need_session
+    [ -n "$to" ] || die "close needs --to WORKER (see 'emacs-agent list')"
+    out=$(call "(bp/agent-orchestration-close \"$(esc "$EMACS_AGENT_SESSION_ID")\" \"$(esc "$to")\")")
+    report "$out" 'Closed*'
     ;;
 
   list)
