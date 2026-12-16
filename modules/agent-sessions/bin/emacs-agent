@@ -13,8 +13,7 @@
 #   emacs-agent worktrees
 #   emacs-agent guide [--main]
 #
-# close ends a worker you started: its agent and terminal.  The dashboard
-# lists it under you as a closed agent, where RET resumes it.
+# close ends a worker you started: its agent and terminal.
 #
 # TYPE is status (the default), question (the sender waits on a reply; the
 # default for send-and-wait) or answer.  Any mail ends a wait.
@@ -40,7 +39,7 @@ set -u
 selfdir=$(cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P) || selfdir=""
 
 usage() {
-  sed -n '3,26p' "$0" | sed -e 's/^# \{0,1\}//'
+  sed -n '3,25p' "$0" | sed -e 's/^# \{0,1\}//'
 }
 
 die() { echo "emacs-agent: $1" >&2; exit 1; }
