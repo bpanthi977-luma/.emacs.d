@@ -23,10 +23,9 @@ code says *what* it does; this file records *why*, so the intent survives edits.
   before redesigning this, not as a description of what is here.
 - `agent-graph*` — the agent graph (see "Agent graph"): `agent-graph-pi.ts`
   is the Pi producer (Claude and Codex are observed from their hooks in
-  `agent-graph.el`), `agent-graph.mjs` the store and replay,
-  `agent-graph-server.mjs` the loopback collector, `graph-view/` the
-  page (HTML, JS, CSS), and `agent-graph.el` the collector lifecycle plus Emacs's own
-  control-plane journal.
+  `agent-graph.el`), `agent-graph/` the viewer (a Rust program: outbox
+  reading, replay, liveness and the window), and `agent-graph.el` the
+  viewer's lifecycle plus Emacs's own control-plane journal.
 - Wiring/config is in `../agent-session-config.el`.
 
 ## Live Emacs safety
@@ -1224,41 +1223,64 @@ invocations, edges are spawns, mail and supervision waits. It answers "what
 did this coordinator start, and is it still running" across Pi, Claude and
 Codex, now and at any past moment. Nothing in it steers an agent.
 
-**Usage.** `M-x bp/agent-graph-install` copies the Pi producer into
-`~/.pi/agent/extensions/` and starts the collector; `bp/agent-graph-start` /
-`-stop` start and stop only the collector process this Emacs owns.
-`M-x bp/agent-graph-view` opens the graph in the browser. It opens
-`/graph?token=…` once: the server answers with the page and an `HttpOnly`,
-`SameSite=Strict` session cookie scoped to `/graph`, and the page replaces
-its own URL with bare `/graph`. Opening bare `/graph` in a browser that was
-never signed in gives a 401 that says to use the command. The token never
-appears in the HTML or JS the server returns, so a copied page or a
-screenshot cannot leak it. A restarted collector reuses the previous token
-if the transport file is still private, so open tabs stay signed in.
+**Usage.** `M-x bp/agent-graph-build` compiles the viewer with cargo
+(install Rust with rustup first); `M-x bp/agent-graph-view` then opens its
+window, or raises the one already open. `M-x bp/agent-graph-install` copies
+the Pi producer into `~/.pi/agent/extensions/`. The window is a child of
+this Emacs that takes commands on stdin (`raise`, `quit`, `screenshot
+PATH`) and closes when stdin does, so it never outlives the Emacs that
+opened it; a window older than the build on disk is replaced on the next
+`view`. `bp/agent-graph-current-text` runs the same program with `--text`
+for a summary, and `--json` prints the whole graph, which is what the
+producer tests check their journals against.
 
-**The layout is physics, not a chart.** The view runs the braindump page's
-d3-force model with its constants (`physics` in `graph-view/agent-graph-view.js`):
-spring links, strong pairwise repulsion, collision, a weak pull to the
-origin, 20 pre-warm ticks before the first paint, and a drag that pins one
-agent and reheats the rest. It is written out rather than loaded from d3
-because the CSP admits only the page's own script, and the forces are exact
-pairwise (~4 ms a tick at 1300 agents), so Barnes–Hut would be complexity
-for nothing. Positions are kept by agent id across the 3-second refreshes,
-so a refresh with nothing new does not move anything. A new agent or edge
-reheats the simulation, and the agent starts beside one it relates to.
-Physics springs follow every recorded relationship, so toggling "All
-relationships" changes what is drawn, never where things are.
+**The journals are the database.** Each agent appends to
+`~/.pi/agent/graph-outbox/<instance-id>/events.jsonl` with its own
+contiguous `source_seq`, and nothing else ever writes that file. The viewer
+reads these files and nothing else: there is no collector, port, token or
+SQLite table, and an agent records the same way whether or not a viewer is
+open. (An earlier Node collector copied events into `graph_events` in
+`agent-sessions.db` and served a browser page; those tables are left in
+place, unused.) Nodes and edges are a projection replayed from the events
+in `(occurred_at, agent, source_seq)` order, which is what makes history
+free: the past is the same replay stopped earlier.
 
-**Every observer writes only its own journal; the collector only reads.**
-Each agent appends to `~/.pi/agent/graph-outbox/<instance-id>/events.jsonl`
-with its own contiguous `source_seq`, and nothing else ever writes that file.
-The collector (`agent-graph-server.mjs`, loopback port 38765) ingests these
-into `graph_events` in `agent-sessions.db`, acknowledges only a contiguous
-durable prefix (so a torn tail is re-read, never skipped), and quarantines an
-event that reuses a seq with different content instead of overwriting it.
-Nodes and edges are a projection replayed from events
-(`agent-graph.mjs`), which is what makes `?at=` history free: the past is the
-same replay stopped earlier.
+**Reading is incremental, because the outbox is large.** It holds every
+invocation ever recorded (10k files and 120k events by late 2026). The
+first read parses all of it in parallel, in about half a second. After
+that a file watcher names the files that changed and only their new bytes
+are read. A torn final line waits for the next write. A sequence number
+seen again with different content is kept as first written and reported
+as an ingest error, as are lines that fail validation; the window lists
+both under "problems". Events that arrive in order are applied to the live
+projection one at a time; only a late one rebuilds it. A full rescan every
+30 seconds covers missed watcher events.
+
+**Liveness is an overlay, never history.** Every 2 seconds the viewer checks
+each running agent's recorded pid and process start time. A dead process,
+a pid that now belongs to another process, or 120 seconds without a sign
+of life changes how the live graph shows that agent, with the evidence in
+its details. The replayed past never includes it.
+
+**The layout is physics, not a chart.** The window runs the braindump
+page's d3-force model with its constants (`view/physics.rs`): spring links,
+strong pairwise repulsion, collision, a weak pull to the origin, 20
+pre-warm ticks before the first paint, and a drag that pins one agent and
+reheats the rest. The forces are exact pairwise; at the few hundred items a
+grouped view draws, Barnes–Hut would be complexity for nothing. Positions
+are kept by id across updates, so an update with nothing new moves nothing.
+A new agent or edge reheats the simulation, and the agent starts beside one
+it relates to. Physics springs follow every recorded relationship, so
+toggling "All relationships" changes what is drawn, never where things are.
+Inactive siblings fold into groups (three or more under one parent), which
+open 25 at a time.
+
+**Replay runs off the window's thread.** Scrubbing the timeline, stepping
+and playback ask a history thread for a moment; it takes only the newest
+ask, moves forward by applying just the events in between, and replays from
+the start only to go back. The timeline's bars count the events that change
+what is drawn (a status, label, parent or relationship end), and stepping
+moves between those.
 
 **Emacs observes from its own journal, never from an agent's.** What only
 Emacs sees, such as an Orca launch, a terminal closing, mail moving or a
@@ -1314,8 +1336,7 @@ registration.
 argument, tool output or mail body is recorded. Only bounded ids, labels,
 status, counts and a 160-character mail subject are. Tool-call events are off
 by default: `AGENT_GRAPH_TOOL_TRACE=1` in an agent's environment is the
-debug opt-in, and even then it records only tool names and call ids. The
-view builds every string as DOM text, never `innerHTML`.
+debug opt-in, and even then it records only tool names and call ids.
 
 **Pi loads each extension with its own module instance.** Pi's loader uses
 jiti with `moduleCache: false`, so the subagent extension importing
@@ -1329,9 +1350,11 @@ producer until it restarts.
 **Tests never touch the real outbox.** Mail, spawn and terminal code paths
 append control events, so every agent-sessions suite binds
 `bp/agent-graph-outbox-root` to a temp directory. Before that, batch runs
-wrote fixture mail and spawns into the live graph. The Node suites run
-against temp stores, and `agent-graph-view-test.mjs` drives an isolated
-headless Chrome profile and stops only the PID it spawned.
+wrote fixture mail and spawns into the live graph. The producer suites
+(`agent-graph-operations-test.el`, `agent-graph-pi-test.js`,
+`agent-graph-subagent-test.js`) read their temp outboxes with the built
+viewer's `--json` and skip when it is not built, so build before running
+them; `cargo test --release` in `agent-graph/` runs the viewer's own tests.
 `agent-graph-subagent-test.js` is run with
 `node -e 'require("./agent-graph-subagent-test.js")'`, not `node --test`.
 
