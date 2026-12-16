@@ -962,6 +962,17 @@ reopens the workflow with its whole history, the same as re-sharing after a
 close. Workflows are not unread items; they carry no highlight, because a
 state change every few minutes would be noise.
 
+**A workflow's line shows where it came from and what is left.** The current
+step is bracketed, `edit → test → [suite] → commit → done`, with the steps
+still ahead dimmed. Where the plan branches, a level shows at most two
+alternatives, `[a|b|…]`. A line has at most five arrows
+(`bp/agent-sessions-workflow-transitions`), the `…` for left-out steps counting
+as one: the future gets them first, after two past steps for context, and the
+past gets what the future leaves. A loop would expand forever, so the arrow
+limit is what ends it. A closed workflow has no future and shows only its
+past. Graphs are parsed once per content string (a weak `eq` cache), not on
+every render.
+
 **The graph buffer splices highlighting into the agent's own DOT.** Attribute
 statements appended before the closing brace merge into earlier ones, so the
 agent's labels and shapes survive while the current step is filled strongly,
