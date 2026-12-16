@@ -106,8 +106,8 @@ is why `bp/agent-session-status-alist` grows a two-line `pi` entry instead of a
 parallel pipeline: an agent that speaks the common event language gets attention
 tracking, the session log, and restore for free, and cannot drift out of sync
 with them. What pi deliberately does not get: fork parentage (Claude-only,
-transcript-based) and native queueing (no known-safe composer moment, so
-mail to a pi agent stays unread for `emacs-agent wait`).
+transcript-based). Mid-turn mail it gets differently, by pull from its own
+extension (see "Orchestration").
 
 **How a session ended is inferred from which hook fired, not from a flag.**
 Emacs runs `kill-emacs-hook` on exit but does *not* run `kill-buffer-hook` for
@@ -606,6 +606,25 @@ Resting Claude sessions use the same composer gate. An unrecognized Claude
 display is treated conservatively as non-empty and waits for the next user
 submission. Other agents keep the idle behavior because typing into a busy TUI
 is not a portable queue API.
+
+**pi pulls its mid-turn mail; Emacs never pushes it.** pi has a native
+steering queue, but only from inside the process (`pi.sendUserMessage(…,
+{deliverAs: "steer"})`, delivered after the current tool batch and before the
+next model call, without touching the editor), and there is no command that
+reaches it from outside. So the pi extension asks at every `turn_end`:
+`bp/agent-orchestration-pi-steer-mail` writes the pending mail to a file when
+Codex's rule says it may interrupt (an actionable type, earlier status riding
+along), and consumes nothing. The extension steers, then names the message
+ids to `bp/agent-orchestration-pi-steered`, which consumes those still unread.
+Consuming only after the steer means a failure leaves the mail for the idle
+paste at `agent_end`; the cost is a duplicate if the confirmation is lost,
+which is the right way round. Both calls are synchronous with a 2s timeout:
+the confirmation must land before the turn's `Stop` triggers that idle paste,
+and a busy Emacs must not stall the turn. It costs one emacsclient call per
+turn when no mail waits. A pi started before the extension was installed
+keeps the old one until it restarts. Tests: `node --test
+agent-sessions-pi-hook-test.js` runs the extension against a fake
+`emacsclient`.
 
 Idle delivery fires on the `Stop` hook (via
 `bp/agent-orchestration-deliver`) and on arrival. It requires both a non-running
