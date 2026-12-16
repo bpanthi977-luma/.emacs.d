@@ -3525,15 +3525,16 @@ string (VALUE unquoted), or `punct' for one of { } [ ] ; , = : -> --."
     (nreverse tokens)))
 
 (defun bp/agent-workflows-parse-dot (text)
-  "Parse DOT TEXT into (:nodes IDS :edges PAIRS :directed BOOL :close POS).
+  "Parse DOT TEXT into a plist of :nodes, :edges, :directed, :strict, :start
+and :close.
 IDS are the node ids in order of first appearance, PAIRS are (FROM . TO) for
-every edge (both ways in an undirected graph), and POS is where the graph's
-closing brace is, which is where the graph buffer splices its highlighting
-in.  Attribute values are skipped: only the shape of the graph matters here.
+every edge (both ways in an undirected graph).  :start is where the graph's
+header begins and :close where its closing brace is: the graph buffer makes
+the graph strict at the one and splices its highlighting in at the other.  Attribute values are skipped: only the shape of the graph matters here.
 Signals an `error' naming the first thing that is not DOT."
   (let ((toks (vconcat (bp/agent-workflows--dot-tokens text)))
         (i 0)
-        nodes edges directed)
+        nodes edges directed strict start)
     (cl-labels
         ((peek (&optional ahead)
            (let ((k (+ i (or ahead 0))))
@@ -3611,7 +3612,8 @@ Signals an `error' naming the first thing that is not DOT."
                          left right)))
                (skip-attributes)
                mentioned)))))
-      (when (keywordp (peek) "strict") (advance))
+      (setq start (nth 2 (peek)))
+      (when (keywordp (peek) "strict") (setq strict t) (advance))
       (cond ((keywordp (peek) "digraph") (setq directed t))
             ((keywordp (peek) "graph"))
             (t (fail "Expected `digraph'")))
@@ -3622,7 +3624,8 @@ Signals an `error' naming the first thing that is not DOT."
       (let ((close (nth 2 (expect "}"))))
         (when (peek) (fail "Unexpected text after the graph"))
         (list :nodes (nreverse nodes) :edges (nreverse edges)
-              :directed directed :close close)))))
+              :directed directed :strict strict :start start
+              :close close)))))
 
 (defun bp/agent-workflows--parse (content)
   "Parse CONTENT with `bp/agent-workflows-parse-dot', or return its error string."
@@ -3890,14 +3893,21 @@ its ends; at the latest event the buffer follows new ones as they arrive."
     (nreverse jumps)))
 
 (defun bp/agent-workflows--decorate (content graph current visits jumps
-                                             colors)
+                                             colors &optional latest)
   "CONTENT with highlighting spliced in before GRAPH's closing brace.
 CURRENT is filled strongly, every node in VISITS (id to count) lightly, a
-node visited more than once is labelled with its count, and each of JUMPS
-becomes a dashed edge, all in COLORS from `bp/agent-workflows--colors'.
+node visited more than once is labelled with its count, each of JUMPS
+becomes a dashed edge, and LATEST, the (FROM . TO) the workflow last took,
+is drawn in the current step's colour; all in COLORS from
+`bp/agent-workflows--colors'.
+
 Later attribute statements merge into a node's own, so the agent's labels
-and shapes survive."
+and shapes survive.  An edge's do too, but only in a strict graph: otherwise
+re-declaring LATEST would draw a second edge beside the agent's.  So the
+graph is made strict, which costs only parallel edges between the same two
+steps."
   (let ((close (plist-get graph :close))
+        (arrow (if (plist-get graph :directed) "->" "--"))
         (lines nil))
     (cl-flet ((node (id count)
                 (format "  %s [style=filled fillcolor=%S fontcolor=%S%s%s]\n"
@@ -3923,14 +3933,32 @@ and shapes survive."
     (dolist (jump jumps)
       (push (format "  %s %s %s [style=dashed color=%S constraint=false]\n"
                     (bp/agent-workflows--dot-quote (car jump))
-                    (if (plist-get graph :directed) "->" "--")
+                    arrow
                     (bp/agent-workflows--dot-quote (cdr jump))
-                    (plist-get colors :jump))
+                    (plist-get colors (if (equal jump latest) :current :jump)))
             lines))
-    (concat (substring content 0 close)
-            "\n  // progress, added by agent-sessions\n"
-            (apply #'concat (nreverse lines))
-            (substring content close))))
+    (when latest
+      (push (format "  %s %s %s [color=%S penwidth=2.5]\n"
+                    (bp/agent-workflows--dot-quote (car latest))
+                    arrow
+                    (bp/agent-workflows--dot-quote (cdr latest))
+                    (plist-get colors :current))
+            lines))
+    (let ((start (plist-get graph :start)))
+      (concat (substring content 0 start)
+              (if (plist-get graph :strict) "" "strict ")
+              (substring content start close)
+              "\n  // progress, added by agent-sessions\n"
+              (apply #'concat (nreverse lines))
+              (substring content close)))))
+
+(defun bp/agent-workflows--latest (path graph)
+  "The last transition in PATH, (FROM . TO), when both are steps of GRAPH."
+  (let ((last-two (last path 2)))
+    (and (cdr last-two)
+         (member (car last-two) (plist-get graph :nodes))
+         (member (cadr last-two) (plist-get graph :nodes))
+         (cons (car last-two) (cadr last-two)))))
 
 (defun bp/agent-workflows--svg (dot colors)
   "Render DOT text with Graphviz; return (svg . DATA) or (error . MESSAGE).
@@ -4028,7 +4056,9 @@ showing the DOT source instead.")
                            (plist-get workflow :visits)
                            (bp/agent-workflows--jumps
                             (plist-get workflow :path) graph)
-                           colors)
+                           colors
+                           (bp/agent-workflows--latest
+                            (plist-get workflow :path) graph))
                           colors)))
           (if (eq (car rendered) 'svg)
               (insert-image (create-image (cdr rendered) 'svg t
