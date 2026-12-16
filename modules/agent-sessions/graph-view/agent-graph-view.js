@@ -583,7 +583,7 @@ async function loadTimeline() {
     // Square-root height: one quiet event stays visible beside a burst.
     const h=0.15+0.85*Math.sqrt(count/top);
     const bar=shape("rect",{x:i+0.1,y:1-h,width:0.8,height:h,class:"tick"});
-    bar.appendChild(shape("title",{},`${count} events`));ticks.appendChild(bar);
+    bar.appendChild(shape("title",{},`${count} ${count===1?"change":"changes"}`));ticks.appendChild(bar);
   }
   ticks.dataset.low=String(low);ticks.dataset.high=String(high);ticks.dataset.bins=String(data.bins.length);
   ticks.appendChild(shape("line",{x1:0,x2:0,y1:0,y2:1,class:"tick-cursor"}));
@@ -626,12 +626,14 @@ async function refresh() {
 async function historical() {
   try {await loadView();} catch(error) {alertProblem(error.message);}
 }
+// Stepping and playback move only through events that change the graph;
+// heartbeats and tool calls would be frames where nothing moves.
 async function nextEvents(fromIso,limit=200) {
-  const {events}=await fetchJson(`/graph/events?start=${encodeURIComponent(fromIso)}&limit=${limit}`);
+  const {events}=await fetchJson(`/graph/events?changes=1&start=${encodeURIComponent(fromIso)}&limit=${limit}`);
   const from=Date.parse(fromIso);return events.filter(e=>Date.parse(e.occurred_at)>from);
 }
 async function previousEvent(fromIso) {
-  const {events}=await fetchJson(`/graph/events?end=${encodeURIComponent(fromIso)}&tail=1&limit=50`);
+  const {events}=await fetchJson(`/graph/events?changes=1&end=${encodeURIComponent(fromIso)}&tail=1&limit=50`);
   const from=Date.parse(fromIso);return events.filter(e=>Date.parse(e.occurred_at)<from).at(-1)||null;
 }
 function describeEvent(e,more=0) {
@@ -649,12 +651,12 @@ async function step(direction) {
   } catch(error) {alertProblem(error.message);}
 }
 
-// Playback. One event at a time steps through the journal at N events a
-// second; accelerated time runs a clock N times faster than real time. A
+// Playback. One change at a time steps through the graph-changing events
+// at N a second; accelerated time runs a clock N times faster than real time. A
 // frame waits for the previous replay to arrive, so a slow replay lowers the
 // frame rate instead of queueing requests. When frames fall behind the
 // requested event rate, a frame takes several events at once and says so.
-const SPEEDS={event:[[1,"1 event/s"],[2,"2 events/s"],[5,"5 events/s"],[10,"10 events/s"],[50,"50 events/s"],[250,"250 events/s"]],
+const SPEEDS={event:[[1,"1 change/s"],[2,"2 changes/s"],[5,"5 changes/s"],[10,"10 changes/s"],[50,"50 changes/s"],[250,"250 changes/s"]],
   time:[[60,"1 min/s"],[600,"10 min/s"],[3600,"1 h/s"],[21600,"6 h/s"],[86400,"1 day/s"]]};
 let playing=null;
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
