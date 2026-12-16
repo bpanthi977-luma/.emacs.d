@@ -572,6 +572,20 @@ export class GraphStore extends EventEmitter {
       if(ownTransaction) this.db.exec("COMMIT");
     } catch(error) { if(ownTransaction) this.db.exec("ROLLBACK"); throw error; }
   }
+  /** How many events fell in each of `bins' equal slices of [start, end]
+   * (default: the whole journal), for the timeline's tick marks. */
+  timeline({start=null,end=null,bins=200}={}) {
+    const bounds=this.db.prepare("SELECT min(occurred_at) AS earliest,max(occurred_at) AS latest,count(*) AS total FROM graph_events").get();
+    const count=Math.min(Math.max(Math.floor(Number(bins))||200,1),2000);
+    const from=start||bounds.earliest,to=end||bounds.latest;
+    const result={earliest:bounds.earliest,latest:bounds.latest,total:bounds.total,start:from,end:to,bins:new Array(count).fill(0)};
+    if(!from||!to) return result;
+    const low=Date.parse(from),span=Math.max(1,Date.parse(to)-low);
+    for(const {occurred_at:time} of this.db.prepare(
+      "SELECT occurred_at FROM graph_events WHERE occurred_at>=? AND occurred_at<=?").all(from,to))
+      result.bins[Math.min(count-1,Math.floor((Date.parse(time)-low)/span*count))]++;
+    return result;
+  }
   publicEvent(row) {
     return {event_id:row.event_id,agent_instance_id:row.agent_instance_id,source_seq:row.source_seq,
       schema_version:row.schema_version,kind:row.kind,occurred_at:row.occurred_at,

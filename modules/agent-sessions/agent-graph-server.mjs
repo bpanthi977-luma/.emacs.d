@@ -30,6 +30,31 @@ export function formatGraph(graph) {
   return lines.join("\n")+"\n";
 }
 
+// The page draws thousands of agents and replays history one frame at a
+// time, so it gets the projection without what it never draws: the event
+// journal (70 MB of a 90 MB answer at 110k events), `child` edges that repeat
+// the spawn edges, spawn records, and per-agent detail such as the model,
+// process and working directory. Detail for the one agent the page selects
+// comes from /graph/node instead.
+const VIEW_NODE_FIELDS=["id","parent_instance_id","runtime_type","label","role","status",
+  "first_seen_at","last_event_at"];
+const VIEW_EDGE_FIELDS=["id","kind","from","to","status","subject","tool_call_id","first_at","last_at"];
+function pick(value,fields) {
+  const out={};for(const field of fields) if(value[field]!==undefined) out[field]=value[field];return out;
+}
+export function viewGraph(graph,{activity=100}={}) {
+  return {schema_version:graph.schema_version,range:graph.range,counts:graph.counts,conflicts:graph.conflicts,
+    nodes:Object.fromEntries(Object.values(graph.nodes).map(n=>[n.id,pick(n,VIEW_NODE_FIELDS)])),
+    edges:graph.edges.filter(e=>e.kind!=="child").map(e=>pick(e,VIEW_EDGE_FIELDS)),
+    events:graph.events.slice(-activity).map(e=>pick(e,["id","kind","agent_instance_id","source_seq","occurred_at"]))};
+}
+/** One agent's full record and its relationships, from the same replay. */
+export function nodeDetail(graph,id) {
+  const node=graph.nodes[id];
+  if(!node) return null;
+  return {node,edges:graph.edges.filter(e=>e.kind!=="child"&&(e.from===id||e.to===id))};
+}
+
 /** The same Executor used in tests and by the Emacs lifecycle bridge. */
 export class GraphServer {
   constructor(options={}) {
@@ -164,6 +189,18 @@ export class GraphServer {
     if(request.method!=="GET") return this.respond(response,405,{error:"method not allowed"});
     if(pathname==="/graph/current" || pathname==="/graph/at") {
       const at=this.query(request).get("at");return this.respond(response,200,this.store.query({at}));
+    }
+    if(pathname==="/graph/view") {
+      const at=this.query(request).get("at");return this.respond(response,200,viewGraph(this.store.query({at})));
+    }
+    if(pathname==="/graph/node") {
+      const q=this.query(request),detail=nodeDetail(this.store.query({at:q.get("at")}),q.get("id"));
+      return detail?this.respond(response,200,detail):this.respond(response,404,{error:"no such agent at that time"});
+    }
+    if(pathname==="/graph/timeline") {
+      const q=this.query(request),start=q.get("start"),end=q.get("end");
+      if(start&&!validTime(start) || end&&!validTime(end)) return this.respond(response,400,{error:"invalid time"});
+      return this.respond(response,200,this.store.timeline({start:validTime(start),end:validTime(end),bins:q.get("bins")}));
     }
     if(pathname==="/graph/text") return this.respond(response,200,{text:formatGraph(this.store.query({at:this.query(request).get("at")}))});
     if(pathname==="/graph/events") {
