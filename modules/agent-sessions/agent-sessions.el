@@ -7564,6 +7564,52 @@ most-recently-viewed order."
       (bp/agent-orchestration--paste buf text)
       (message "Sent selected text to %s" (buffer-name buf)))))
 
+;;;; Steering mail into a running pi turn
+
+(defun bp/agent-orchestration--pi-session-p (session)
+  "Non-nil when SESSION is a pi conversation."
+  (equal (downcase (format "%s" (plist-get session :agent-type))) "pi"))
+
+(defun bp/agent-orchestration-pi-steer-mail (id file)
+  "Write the mail a running pi turn in terminal ID should be steered with.
+Called by pi's extension at each `turn_end'.  When ID is a pi session with
+pending mail that may steer a running turn, write JSON to FILE with the
+message ids and the text to steer with, and return t; otherwise return nil and
+write nothing.  The rule is Codex's: only `question' and `answer' interrupt a
+turn, and earlier `status' mail rides along with them so delivery cannot
+reorder the inbox; plain status waits for `agent_end' and the idle paste.
+Nothing is consumed here.  The extension steers first and then confirms with
+`bp/agent-orchestration-pi-steered', so a failed steer leaves the mail unread."
+  (let* ((session (bp/agent-sessions--session-for-id id))
+         (pending (and session
+                       (bp/agent-orchestration--pi-session-p session)
+                       (bp/agent-orchestration--pending id))))
+    (when (seq-some (lambda (m)
+                      (member (plist-get m :type)
+                              bp/agent-orchestration-actionable-message-types))
+                    pending)
+      (with-temp-file file
+        (insert (json-encode
+                 (list (cons 'ids (vconcat (mapcar (lambda (m) (plist-get m :id))
+                                                   pending)))
+                       (cons 'text
+                             (concat "$orca (/orca) agent mail arrived.\n\n"
+                                     (bp/agent-orchestration--format-messages
+                                      pending)))))))
+      t)))
+
+(defun bp/agent-orchestration-pi-steered (id message-ids)
+  "Mark MESSAGE-IDS, steered into terminal ID's pi turn, read.
+Only those still unread are consumed, so a message read meanwhile by other
+means is not recorded twice.  Return the number consumed."
+  (let ((steered (seq-filter (lambda (m) (member (plist-get m :id) message-ids))
+                             (bp/agent-orchestration--pending id))))
+    (when steered
+      (bp/agent-orchestration--consume steered)
+      (bp/agent-graph-mail-delivered steered)
+      (bp/agent-sessions--refresh-if-visible))
+    (length steered)))
+
 (defun bp/agent-orchestration-deliver (id &optional user-prompt-submitted)
   "Hand ID's pending mail to its agent when safe; return the delivery method.
 The result is `delivered' for a generic idle-terminal paste, `queued' for an
