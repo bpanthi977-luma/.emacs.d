@@ -1451,6 +1451,30 @@ and stranger-sid."
     ;; The log keeps them, so `R' can still offer them.
     (should (= 2 (length (bp/agent-sessions--log-rows "close_reason = 'closed'"))))))
 
+(ert-deftest bp/agent-orchestration-new-close-folds-a-section-unfolded-before ()
+  (bp/agent-orchestration-test--with-worker
+    (with-current-buffer stranger
+      (setq-local bp/agent-orchestration-coordinator "1-1")
+      (setq-local bp/agent-session--branched-from '("parent-sid" . "Parent task")))
+    (bp/agent-sessions--log-update stranger "pi" "stranger-sid")
+    (bp/agent-orchestration-close "1-1" "1-2")
+    (with-temp-buffer
+      (magit-section-mode)
+      (setq-local magit-section-set-visibility-hook
+                  '(magit-section-cached-visibility))
+      (bp/agent-orchestration-test--render-closed "1-1")
+      ;; The user unfolds it, which magit remembers.
+      (let ((group (car (oref magit-root-section children))))
+        (magit-section-show group)
+        (magit-section-cache-visibility group))
+      (bp/agent-orchestration-test--render-closed "1-1")
+      (should-not (oref (car (oref magit-root-section children)) hidden))
+      ;; Another close: the section starts folded again.
+      (bp/agent-orchestration-close "1-1" "1-3")
+      (bp/agent-orchestration-test--render-closed "1-1")
+      (should (string-match-p "closed agents (2)" (buffer-string)))
+      (should (oref (car (oref magit-root-section children)) hidden)))))
+
 (ert-deftest bp/agent-orchestration-resume-closed-restores-the-worker ()
   (bp/agent-orchestration-test--with-worker
     (bp/agent-orchestration-close "1-1" "1-2")

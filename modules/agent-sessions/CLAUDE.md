@@ -467,7 +467,11 @@ gets `close_reason = 'closed'`, and the `killed` update that the kill hook
 then runs touches only open rows, so the two never fight.
 
 The dashboard lists a coordinator's closed workers in a `closed agents (N)`
-section after its live ones, folded by default. Those rows are not live
+section after its live ones, folded by default. Its section value is the parent
+paired with the newest closed row's id, not the parent alone. Magit remembers
+folding by value, so keyed on the parent, one unfold (or `Shift+TAB` to the
+deepest level, which caches every section open) left every later close
+unfolded. A new close is a new value and starts folded; a `TAB` holds until then. Those rows are not live
 sessions, which the ephemerality rule reserves rows for. What they show is the
 log's record of an ending, like `R`'s list placed under the parent, and they
 read `closed`, never a live status. A row counts while it is its session's

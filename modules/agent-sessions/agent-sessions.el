@@ -8684,7 +8684,16 @@ one level in.  LIVE is `bp/agent-orchestration--live-agent-sids'."
          (rows (bp/agent-orchestration--closed-rows parent-sid live)))
     (when rows
       (let ((indent (concat "    " (make-string (* 2 (1+ depth)) ?\s))))
-        (magit-insert-section (bp/agent-session-closed-group parent-sid t)
+        ;; Valued by the newest close too: magit remembers a section's folding
+        ;; by its value, so keyed on the parent alone, unfolding it once (or
+        ;; Shift+TAB to the deepest level) left every later close unfolded.
+        ;; A TAB still holds until the next close.
+        (magit-insert-section (bp/agent-session-closed-group
+                               (cons parent-sid
+                                     (apply #'max (mapcar (lambda (r)
+                                                            (plist-get r :row-id))
+                                                          rows)))
+                               t)
           (magit-insert-heading
             (propertize (format "%s  closed agents (%d)\n" indent (length rows))
                         'font-lock-face 'shadow))
@@ -8713,7 +8722,7 @@ one level in.  LIVE is `bp/agent-orchestration--live-agent-sids'."
   (let ((section (magit-current-section)))
     (when (and section (eq (oref section type) 'bp/agent-session-closed-row))
       (let ((sid (oref section value))
-            (parent (oref (oref section parent) value)))
+            (parent (car (oref (oref section parent) value))))
         (seq-find (lambda (row) (equal (plist-get row :agent-sid) sid))
                   (and bp/agent-orchestration--closed
                        (gethash parent bp/agent-orchestration--closed)))))))
@@ -8746,7 +8755,7 @@ session log keeps the session, so `R' can still resume it."
          t))
       ('bp/agent-session-closed-group
        (let ((rows (bp/agent-orchestration--closed-rows
-                    (oref section value)
+                    (car (oref section value))
                     (bp/agent-orchestration--live-agent-sids)))
              (ident (bp/agent-sessions--neighbour-ident section)))
          (bp/agent-orchestration--dismiss-closed rows)
