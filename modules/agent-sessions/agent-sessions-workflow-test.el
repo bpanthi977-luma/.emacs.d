@@ -297,6 +297,40 @@ fontcolor=\"#b2b2b2\"]")
       (should (equal (plist-get graph :nodes)
                      (plist-get (bp/agent-workflows-parse-dot dot) :nodes))))))
 
+(ert-deftest bp/agent-workflow-decoration-colours-the-latest-transition ()
+  (let* ((graph (bp/agent-workflows-parse-dot bp/agent-workflow-test--graph))
+         (visits (make-hash-table :test 'equal))
+         (latest (bp/agent-workflows--latest '("plan" "code" "test") graph))
+         (dot (bp/agent-workflows--decorate
+               bp/agent-workflow-test--graph graph "test" visits nil
+               bp/agent-workflow-test--colors latest)))
+    (should (equal '("code" . "test") latest))
+    ;; Strict, so the re-declared edge merges into the agent's edge
+    ;; instead of being drawn beside it.
+    (should (string-prefix-p "strict digraph {" dot))
+    (should (string-match-p
+             (regexp-quote "\"code\" -> \"test\" [color=\"#a45bad\" penwidth=2.5]")
+             dot))
+    ;; The parser lists the re-declared edge twice; Graphviz, strict, once.
+    (should (equal (plist-get graph :edges)
+                   (seq-uniq (plist-get (bp/agent-workflows-parse-dot dot)
+                                        :edges)))))
+  ;; A latest step taken with no edge colours its dashed jump instead.
+  (let* ((graph (bp/agent-workflows-parse-dot "strict digraph { a -> b }"))
+         (dot (bp/agent-workflows--decorate
+               "strict digraph { a -> b }" graph "a"
+               (make-hash-table :test 'equal) '(("b" . "a"))
+               bp/agent-workflow-test--colors '("b" . "a"))))
+    ;; Already strict: not made strict twice.
+    (should (string-prefix-p "strict digraph { a -> b" dot))
+    (should (string-match-p
+             (regexp-quote "\"b\" -> \"a\" [style=dashed color=\"#a45bad\"")
+             dot)))
+  ;; No transition yet, or one from a step the graph no longer has.
+  (let ((graph (bp/agent-workflows-parse-dot "digraph { a -> b }")))
+    (should-not (bp/agent-workflows--latest '("a") graph))
+    (should-not (bp/agent-workflows--latest '("gone" "a") graph))))
+
 (ert-deftest bp/agent-workflow-colors-follow-the-theme ()
   ;; Colours a batch Emacs's terminal palette has exactly: it would snap
   ;; any other to the nearest one it does have.
