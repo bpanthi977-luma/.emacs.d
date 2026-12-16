@@ -1237,6 +1237,130 @@ old screen.  Mail used to wait there until the human submitted a prompt."
           (when (buffer-live-p buf)
             (kill-buffer buf)))))))
 
+;;; Closing workers
+
+(defmacro bp/agent-orchestration-test--with-worker (&rest body)
+  "Run BODY with a coordinator, its worker and a stranger, all logged.
+Binds `parent', `worker' and `stranger' to their terminal buffers, with
+terminal ids 1-1, 1-2 and 1-3 and agent session ids parent-sid, worker-sid
+and stranger-sid."
+  (declare (indent 0) (debug t))
+  `(bp/agent-sessions-test--with-temp-db
+     (let ((bp/agent-sessions (make-hash-table :test 'equal))
+           (bp/agent-session-id->buffer (make-hash-table :test 'equal))
+           (bp/agent-orchestration--closed nil)
+           (parent (generate-new-buffer " *close-parent*"))
+           (worker (generate-new-buffer " *close-worker*"))
+           (stranger (generate-new-buffer " *close-stranger*")))
+       (unwind-protect
+           (cl-letf (((symbol-function 'bp/agent-session--repo-info)
+                      (lambda (_) (list :worktree "wt"
+                                        :worktree-path temporary-file-directory))))
+             (pcase-dolist (`(,buf ,id ,sid) (list (list parent "1-1" "parent-sid")
+                                                   (list worker "1-2" "worker-sid")
+                                                   (list stranger "1-3" "stranger-sid")))
+               (with-current-buffer buf
+                 (setq-local bp/agent-session-id id)
+                 (add-hook 'kill-buffer-hook #'bp/agent-session--cleanup nil t))
+               (puthash id buf bp/agent-session-id->buffer)
+               (puthash id (list :buffer buf :agent-session-id sid
+                                 :agent-type "pi" :worktree "wt")
+                        bp/agent-sessions))
+             (with-current-buffer worker
+               (setq-local bp/agent-orchestration-coordinator "1-1")
+               (setq-local bp/agent-session--branched-from
+                           '("parent-sid" . "Parent task"))
+               (setq-local bp/agent-session-title-override "Worker task"))
+             (bp/agent-sessions--log-update worker "pi" "worker-sid")
+             ,@body)
+         (dolist (buf (list parent worker stranger))
+           (when (buffer-live-p buf)
+             (let ((kill-buffer-query-functions nil))
+               (kill-buffer buf))))))))
+
+(ert-deftest bp/agent-orchestration-close-is-only-for-the-coordinator ()
+  (bp/agent-orchestration-test--with-worker
+    (should (string-match-p "not your worker"
+                            (bp/agent-orchestration-close "1-3" "1-2")))
+    (should (string-match-p "cannot close itself"
+                            (bp/agent-orchestration-close "1-2" "1-2")))
+    ;; A session forked with `b' records a parent too, but nobody spawned it.
+    (with-current-buffer worker
+      (setq-local bp/agent-orchestration-coordinator nil))
+    (should (string-match-p "not your worker"
+                            (bp/agent-orchestration-close "1-1" "1-2")))
+    (should (buffer-live-p worker))
+    (should (string-match-p "No running agent"
+                            (bp/agent-orchestration-close "1-1" "nobody")))))
+
+(ert-deftest bp/agent-orchestration-close-kills-and-lists-the-worker ()
+  (bp/agent-orchestration-test--with-worker
+    ;; Addressed by its durable id, the way a coordinator restored since
+    ;; spawning would still know it.
+    (should (string-prefix-p "Closed 1-2"
+                             (bp/agent-orchestration-close "1-1" "worker-sid")))
+    (should-not (buffer-live-p worker))
+    (should (equal '(("closed"))
+                   (sqlite-select bp/agent-sessions--db
+                                  "SELECT close_reason FROM sessions
+                                    WHERE agent_sid = 'worker-sid'")))
+    (let ((rows (gethash "parent-sid" bp/agent-orchestration--closed)))
+      (should (equal '("worker-sid") (mapcar (lambda (r) (plist-get r :agent-sid))
+                                             rows)))
+      (should (equal "Worker task" (plist-get (car rows) :title))))))
+
+(ert-deftest bp/agent-orchestration-coordinator-restored-since-may-close ()
+  (bp/agent-orchestration-test--with-worker
+    ;; The coordinator came back in a new terminal: same durable id, new
+    ;; terminal id, so the worker's recorded coordinator no longer matches.
+    (with-current-buffer worker
+      (setq-local bp/agent-orchestration-coordinator "0-9"))
+    (should (string-prefix-p "Closed" (bp/agent-orchestration-close "1-1" "1-2")))))
+
+(ert-deftest bp/agent-orchestration-closed-agents-section-starts-folded ()
+  (bp/agent-orchestration-test--with-worker
+    (bp/agent-orchestration-close "1-1" "1-2")
+    (with-temp-buffer
+      (magit-section-mode)
+      (let ((inhibit-read-only t))
+        (magit-insert-section (bp/agent-sessions-root)
+          (bp/agent-orchestration--insert-closed
+           (list :id "1-1" :session (gethash "1-1" bp/agent-sessions))
+           0 (bp/agent-orchestration--live-agent-sids))))
+      (should (string-match-p "closed agents (1)" (buffer-string)))
+      (should (string-match-p "Worker task" (buffer-string)))
+      (let ((group (car (oref magit-root-section children))))
+        (should (eq 'bp/agent-session-closed-group (oref group type)))
+        (should (oref group hidden))))))
+
+(ert-deftest bp/agent-orchestration-resume-closed-restores-the-worker ()
+  (bp/agent-orchestration-test--with-worker
+    (bp/agent-orchestration-close "1-1" "1-2")
+    (let (env resumed)
+      (cl-letf (((symbol-function 'bp/agent-session--spawn)
+                 (lambda (_worktree _type _sid _commands branched-from _prompt)
+                   (setq env bp/agent-sessions--extra-terminal-env)
+                   (setq resumed (generate-new-buffer " *close-resumed*"))
+                   (with-current-buffer resumed
+                     (setq-local bp/agent-session-id "1-4")
+                     (setq-local bp/agent-session--branched-from branched-from))
+                   (puthash "1-4" resumed bp/agent-session-id->buffer)
+                   (bp/agent-sessions--log-open resumed)
+                   resumed)))
+        (unwind-protect
+            (let ((row (car (gethash "parent-sid" bp/agent-orchestration--closed))))
+              (let ((buf (bp/agent-orchestration-resume-closed row)))
+                (should (eq resumed buf)))
+              (should (member "EMACS_AGENT_COORDINATOR=1-1" env))
+              (should (equal "1-1" (buffer-local-value
+                                    'bp/agent-orchestration-coordinator resumed)))
+              (should (equal "parent-sid"
+                             (car (buffer-local-value
+                                   'bp/agent-session--branched-from resumed))))
+              ;; Its new log row is now the latest, so it is no longer closed.
+              (should-not (gethash "parent-sid" bp/agent-orchestration--closed)))
+          (when (buffer-live-p resumed) (kill-buffer resumed)))))))
+
 (ert-deftest bp/agent-sessions-never-prompted-claude-is-not-resumable ()
   (let* ((config (make-temp-file "agent-claude-config-" t))
          (process-environment (cons (concat "CLAUDE_CONFIG_DIR=" config)
