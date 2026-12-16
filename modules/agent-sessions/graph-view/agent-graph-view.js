@@ -13,7 +13,7 @@ const warning=document.getElementById("warning");
 const NS="http://www.w3.org/2000/svg";
 const $=id=>document.getElementById(id);
 let graph=null,at=null,loading=false,selectedId=null,selectedEdge=null,selectedGroup=null;
-let model=null,historyTimer=null;
+let model=null;
 let zoom=1,panX=0,panY=0,autoFit=true,pointer=null;
 let svg,world,nodeElements=new Map(),edgeElements=[];
 function element(tag,attributes={},text) {
@@ -545,12 +545,25 @@ let lastDetail=null;
 // graph, else the ISO moment the graph is replayed at.
 const ticks=$("ticks");
 const span={earliest:null,latest:null,fetchedAt:0};
-let viewSequence=0;
-async function loadView() {
-  const sequence=++viewSequence;
-  const value=await fetchJson(at?`/graph/view?at=${encodeURIComponent(at)}`:"/graph/view");
-  if(sequence!==viewSequence)return false;
-  show(value);return true;
+// One replay request at a time. Scrubbing asks for a new moment on every
+// mouse move, and sending each one queued replays on the collector faster
+// than it answers, so the graph trailed the thumb by seconds. While a
+// request is out, later asks only note that the moment moved; when it
+// returns, it is drawn and one more request fetches wherever `at' is by then.
+let viewLoad=null,viewAgain=false;
+function loadView() {
+  if(viewLoad) {viewAgain=true;return viewLoad;}
+  viewLoad=(async()=>{
+    try {
+      do {
+        viewAgain=false;const moment=at;
+        const value=await fetchJson(moment?`/graph/view?at=${encodeURIComponent(moment)}`:"/graph/view");
+        show(value); // even a moment already passed: the nearest frame beats none while dragging
+      } while(viewAgain);
+    } finally {viewLoad=null;}
+    return true;
+  })();
+  return viewLoad;
 }
 async function loadTimeline() {
   const width=ticks.clientWidth||600,bins=Math.max(40,Math.min(1000,Math.floor(width/3)));
@@ -694,10 +707,7 @@ async function play() {
 // Controls.
 $("refresh").addEventListener("click",()=>at?historical():refresh());
 $("live").addEventListener("click",goLive);
-timeline.addEventListener("input",()=>{
-  stopPlaying();setMoment(Number(timeline.value));
-  clearTimeout(historyTimer);historyTimer=setTimeout(historical,100);
-});
+timeline.addEventListener("input",()=>{stopPlaying();setMoment(Number(timeline.value));historical();});
 $("jump").addEventListener("change",()=>{
   const ms=new Date($("jump").value).getTime();if(!Number.isFinite(ms))return;
   stopPlaying();
