@@ -1,4 +1,4 @@
-;;; agent-graph.el --- Local agent graph collector lifecycle  -*- lexical-binding: t; -*-
+;;; agent-graph.el --- Agent graph viewer lifecycle and control journal  -*- lexical-binding: t; -*-
 
 ;; This file deliberately uses lexical binding.  Load it normally (for example
 ;; with `load-file'); do not evaluate its forms from the dynamically-bound
@@ -6,10 +6,12 @@
 
 ;;; Commentary:
 
-;; Explicit lifecycle and read-only viewing for the Node agent graph collector.
-;; Requiring this file has no side effects: `bp/agent-graph-install' copies the
-;; Pi extension and starts the collector, while `bp/agent-graph-start' only
-;; starts it.  Only process handles created here are ever stopped.
+;; The agent graph is drawn by a native program, `agent-graph/', which reads
+;; the agents' outbox journals directly: there is no collector, port or
+;; database.  `bp/agent-graph-view' opens its window as a child of this Emacs,
+;; which is the only process ever stopped here; `bp/agent-graph-current-text'
+;; asks the same program for a text summary.  `bp/agent-graph-build' compiles
+;; it with cargo.  Requiring this file has no side effects.
 
 ;;; Code:
 
@@ -17,36 +19,25 @@
 (require 'json)
 (require 'seq)
 (require 'subr-x)
-(require 'url)
 
 (defgroup agent-graph nil
-  "Local collection and viewing of agent graph events."
+  "Recording and viewing of agent graph events."
   :group 'tools)
 
 (defconst bp/agent-graph--dir
   (if (boundp 'bp/agent-sessions--dir)
       bp/agent-sessions--dir
     (file-name-directory (or load-file-name buffer-file-name default-directory)))
-  "Directory containing the agent graph Node programs and Pi extension.")
+  "Directory containing the agent graph program and Pi extension.")
 
-(defcustom bp/agent-graph-node-executable "node"
-  "Node executable used to run the local graph collector.
-This is an executable name or path, not a shell command."
-  :type 'string
-  :group 'agent-graph)
+(defconst bp/agent-graph--crate (expand-file-name "agent-graph" bp/agent-graph--dir)
+  "Cargo package of the agent graph viewer.")
 
-(defcustom bp/agent-graph-port 38765
-  "Loopback TCP port requested for the graph collector.
-Zero asks the operating system for a free port, which is useful for isolated
-sessions and tests.  The selected port is recorded in the transport file."
-  :type 'integer
-  :group 'agent-graph)
-
-(defcustom bp/agent-graph-db-file
-  (if (boundp 'bp/agent-sessions-db-file)
-      bp/agent-sessions-db-file
-    (expand-file-name "agent-sessions.db" user-emacs-directory))
-  "SQLite database used by the graph collector."
+(defcustom bp/agent-graph-executable
+  (expand-file-name (concat "target/release/agent-graph"
+                            (if (memq system-type '(windows-nt ms-dos)) ".exe" ""))
+                    bp/agent-graph--crate)
+  "The agent graph program, as `bp/agent-graph-build' produces it."
   :type 'file
   :group 'agent-graph)
 
@@ -56,49 +47,22 @@ sessions and tests.  The selected port is recorded in the transport file."
   :type 'directory
   :group 'agent-graph)
 
-(defcustom bp/agent-graph-transport-file
-  (expand-file-name "~/.pi/agent/graph-transport.json")
-  "JSON file through which the collector publishes its local endpoint."
-  :type 'file
-  :group 'agent-graph)
-
 (defcustom bp/agent-graph-pi-extension-file
   (expand-file-name "~/.pi/agent/extensions/agent-graph-pi.ts")
   "Destination of the installed agent graph Pi extension."
   :type 'file
   :group 'agent-graph)
 
-(defcustom bp/agent-graph-startup-timeout 5.0
-  "Maximum seconds to wait for startup information after launching Node."
-  :type 'number
-  :group 'agent-graph)
-
-(defcustom bp/agent-graph-request-timeout 3.0
-  "Maximum seconds for a read-only local graph HTTP request."
-  :type 'number
-  :group 'agent-graph)
-
-(defcustom bp/agent-graph-request-max-bytes (* 4 1024 1024)
-  "Maximum response size accepted by `bp/agent-graph--request'."
-  :type 'integer
-  :group 'agent-graph)
-
-(defvar bp/agent-graph--process nil
-  "The collector child most recently started by this Emacs, if still relevant.
-A non-nil value is never, by itself, evidence of ownership: the process must
-also have its `bp/agent-graph-owned' property set by `bp/agent-graph-start'.")
+(defvar bp/agent-graph--window nil
+  "The graph window this Emacs started, if any.
+Not `bp/agent-graph--process': the old Node collector's code used that
+name, and an Emacs that still has it loaded must not mistake the
+collector for the window.")
 
 (defconst bp/agent-graph--diagnostic-buffer-name "*agent-graph diagnostics*")
-(defconst bp/agent-graph--stdout-limit (* 1024 1024))
-
-;; The server program's CLI gets its paths from the environment but its port
-;; from GraphServer's options.  This small, fixed ESM entry point supplies that
-;; option without generating shell syntax or modifying the shared server file.
-(defconst bp/agent-graph--node-entry
-  "import(process.env.AGENT_GRAPH_SERVER).then(({main}) => main({port:Number(process.env.AGENT_GRAPH_PORT ?? 38765)})).catch(error => { console.error(error); process.exitCode = 1; });")
 
 (defun bp/agent-graph--diagnostics ()
-  "Return the diagnostic buffer used for collector stderr and lifecycle notes."
+  "Return the diagnostic buffer used for viewer output and lifecycle notes."
   (or (get-buffer bp/agent-graph--diagnostic-buffer-name)
       (with-current-buffer (get-buffer-create bp/agent-graph--diagnostic-buffer-name)
         (fundamental-mode)
@@ -112,292 +76,89 @@ FORMAT-STRING and ARGUMENTS have the same meaning as for `format'."
     (insert (apply #'format format-string arguments))
     (unless (bolp) (insert "\n"))))
 
-(defun bp/agent-graph--startup-line (process line)
-  "Consume one collector startup LINE from PROCESS."
-  (condition-case error-data
-      (let* ((startup (json-read-from-string line))
-             (transport (alist-get 'transport startup)))
-        (process-put process 'bp/agent-graph-startup startup)
-        (when (stringp transport)
-          (process-put process 'bp/agent-graph-transport transport))
-        ;; A reused child is just a short-lived client of an already-running
-        ;; collector.  Its exit must never be interpreted as stopping that
-        ;; collector, and this Emacs must not retain it as its server child.
-        (when (eq (alist-get 'reused startup) t)
-          (process-put process 'bp/agent-graph-reused t)
-          (when (eq bp/agent-graph--process process)
-            (setq bp/agent-graph--process nil))))
-    (error
-     (bp/agent-graph--diagnose "Unrecognised collector stdout: %s (%s)\n"
-                               line (error-message-string error-data)))))
-
-(defun bp/agent-graph--filter (process chunk)
-  "Accumulate startup JSON emitted by PROCESS in CHUNK.
-The filter is asynchronous, so an arbitrarily noisy child cannot delay return
-from `bp/agent-graph-start'.  Startup output has a fixed memory bound."
-  (let ((pending (concat (or (process-get process 'bp/agent-graph-stdout) "")
-                         chunk)))
-    (while (string-match "\n" pending)
-      (let ((line (substring pending 0 (match-beginning 0))))
-        (setq pending (substring pending (match-end 0)))
-        (when (string-suffix-p "\r" line)
-          (setq line (substring line 0 -1)))
-        (unless (string-empty-p (string-trim line))
-          (bp/agent-graph--startup-line process line))))
-    (if (> (length pending) bp/agent-graph--stdout-limit)
-        (progn
-          (process-put process 'bp/agent-graph-stdout nil)
-          (bp/agent-graph--diagnose
-           "Collector stdout exceeded startup limit; stopping owned child.\n")
-          (when (process-live-p process)
-            (delete-process process)))
-      (process-put process 'bp/agent-graph-stdout pending))))
-
-(defun bp/agent-graph--sentinel (process event)
-  "Record PROCESS termination EVENT and forget that exact child."
-  (bp/agent-graph--diagnose "Collector %s: %s" (process-name process) event)
-  (when (eq bp/agent-graph--process process)
-    (setq bp/agent-graph--process nil)))
-
-(defun bp/agent-graph--server-script ()
-  "Return the graph server script shipped beside this library."
-  (expand-file-name "agent-graph-server.mjs" bp/agent-graph--dir))
+(defun bp/agent-graph--executable ()
+  "Return the agent graph program, or signal how to build it."
+  (let ((program (expand-file-name bp/agent-graph-executable)))
+    (unless (file-executable-p program)
+      (user-error "Agent graph program not built: run M-x bp/agent-graph-build"))
+    program))
 
 ;;;###autoload
-(defun bp/agent-graph-start ()
-  "Start the local graph collector if needed and return its child process.
-Return immediately; startup JSON is handled by the process filter.  Repeated
-calls while the same child is live return that identical process.  Node's own
-transport check reuses a healthy matching collector instead of binding a
-second port.
+(defun bp/agent-graph-build ()
+  "Compile the agent graph program with cargo, in a compilation buffer."
+  (interactive)
+  (unless (executable-find "cargo")
+    (user-error "Building the agent graph needs cargo (https://rustup.rs)"))
+  (let ((default-directory (file-name-as-directory bp/agent-graph--crate)))
+    (compile "cargo build --release")))
 
-The executable, paths and numeric port are passed directly as argv and process
-environment entries, never through a shell."
-  (if (process-live-p bp/agent-graph--process)
-      bp/agent-graph--process
-    (setq bp/agent-graph--process nil)
-    (unless (integerp bp/agent-graph-port)
-      (user-error "Agent graph port must be an integer"))
-    (unless (<= 0 bp/agent-graph-port 65535)
-      (user-error "Agent graph port must be between 0 and 65535"))
-    (let ((server (bp/agent-graph--server-script)))
-      (unless (file-readable-p server)
-        (user-error "Agent graph server is not readable: %s" server))
-      (unless (executable-find bp/agent-graph-node-executable)
-        (user-error "Agent graph Node executable not found: %s"
-                    bp/agent-graph-node-executable))
-      (let ((process-environment (copy-sequence process-environment))
-            process)
-        (setenv "AGENT_GRAPH_SERVER" server)
-        (setenv "AGENT_GRAPH_DB" (expand-file-name bp/agent-graph-db-file))
-        (setenv "AGENT_GRAPH_OUTBOX_ROOT"
-                (expand-file-name bp/agent-graph-outbox-root))
-        (setenv "AGENT_GRAPH_TRANSPORT"
-                (expand-file-name bp/agent-graph-transport-file))
-        (setenv "AGENT_GRAPH_PORT" (number-to-string bp/agent-graph-port))
-        (setq process
-              (make-process
-               :name "agent-graph-collector"
-               :buffer nil
-               :command (list bp/agent-graph-node-executable
-                              "--eval" bp/agent-graph--node-entry)
-               :coding 'utf-8-unix
-               :connection-type 'pipe
-               :noquery t
-               :filter #'bp/agent-graph--filter
-               :sentinel #'bp/agent-graph--sentinel
-               :stderr (bp/agent-graph--diagnostics)))
-        ;; This property, not a process name or PID search, is the ownership
-        ;; record used by stop and kill-emacs-hook.
-        (process-put process 'bp/agent-graph-owned t)
-        (setq bp/agent-graph--process process)
-        (unless (member #'bp/agent-graph--shutdown kill-emacs-hook)
-          (add-hook 'kill-emacs-hook #'bp/agent-graph--shutdown))
-        process))))
+(defun bp/agent-graph--live-p ()
+  "Return the graph window process when it is still running."
+  (and (process-live-p bp/agent-graph--window) bp/agent-graph--window))
 
-(defun bp/agent-graph-stop ()
-  "Stop only the owned live collector child, if there is one.
-Never search for processes by name and never signal another Emacs or an
-already-running collector that was merely reused.  Return non-nil when this
-call stopped a live child."
-  (let ((process bp/agent-graph--process))
-    (setq bp/agent-graph--process nil)
-    (remove-hook 'kill-emacs-hook #'bp/agent-graph--shutdown)
-    (when (and (processp process)
-               (process-get process 'bp/agent-graph-owned)
-               (process-live-p process))
-      ;; Do not let normal sentinel bookkeeping obscure this synchronous,
-      ;; handle-specific shutdown.  `delete-process' acts on PROCESS alone.
-      (set-process-filter process nil)
-      (set-process-sentinel process nil)
-      (delete-process process)
-      t)))
+(defun bp/agent-graph--outdated-p (process)
+  "Return non-nil when the program on disk is newer than PROCESS's."
+  (let ((built (file-attribute-modification-time
+                (file-attributes (expand-file-name bp/agent-graph-executable)))))
+    (and built (time-less-p (process-get process 'bp/agent-graph-built) built))))
 
-(defun bp/agent-graph--shutdown ()
-  "Kill-emacs-hook entry which stops only our graph child."
-  (bp/agent-graph-stop))
-
-(defun bp/agent-graph--read-transport (&optional file)
-  "Read transport FILE, defaulting to `bp/agent-graph-transport-file'."
-  (json-read-file (or file bp/agent-graph-transport-file)))
-
-(defun bp/agent-graph--await-transport (&optional process)
-  "Wait boundedly for startup from PROCESS and return its parsed transport.
-With no PROCESS, just read the configured transport file."
-  (if (not process)
-      (bp/agent-graph--read-transport)
-    (let ((deadline (+ (float-time) bp/agent-graph-startup-timeout))
-          startup)
-      (while (and (not startup)
-                  (process-live-p process)
-                  (< (float-time) deadline))
-        (accept-process-output process 0.05)
-        (setq startup (process-get process 'bp/agent-graph-startup)))
-      (unless startup
-        (user-error "Agent graph collector did not report startup; see %s"
-                    bp/agent-graph--diagnostic-buffer-name))
-      (bp/agent-graph--read-transport
-       (or (process-get process 'bp/agent-graph-transport)
-           (alist-get 'transport startup)
-           bp/agent-graph-transport-file)))))
-
-(defun bp/agent-graph--local-url (url-string)
-  "Validate and return a parsed loopback HTTP URL-STRING."
-  (let ((url (url-generic-parse-url url-string)))
-    (unless (and (equal (url-type url) "http")
-                 (member (downcase (or (url-host url) ""))
-                         '("127.0.0.1" "localhost" "::1"))
-                 (not (url-user url)))
-      (user-error "Agent graph endpoint is not loopback HTTP: %s" url-string))
-    url))
-
-(defun bp/agent-graph--request-url (transport path)
-  "Build a local request URL from TRANSPORT and absolute PATH."
-  (unless (and (stringp path)
-               (string-prefix-p "/" path)
-               (not (string-prefix-p "//" path))
-               (not (string-match-p "[\r\n]" path)))
-    (user-error "Agent graph request path must be one absolute local path"))
-  (let* ((parsed (bp/agent-graph--local-url (alist-get 'url transport)))
-         (host (url-host parsed))
-         (port (or (url-port parsed) 80)))
-    (format "http://%s:%d%s"
-            (if (string-match-p ":" host) (concat "[" host "]") host)
-            port path)))
-
-(defun bp/agent-graph--response-error (buffer)
-  "Return a short HTTP status description for response BUFFER."
-  (with-current-buffer buffer
-    (goto-char (point-min))
-    (if (looking-at "HTTP/[0-9.]+ +\\([0-9]+\\)[^\n]*")
-        (match-string 0)
-      "invalid HTTP response")))
-
-;;;###autoload
-(defun bp/agent-graph--request (path &optional transport)
-  "Perform a bounded, read-only GET to PATH on the local graph server.
-TRANSPORT is a parsed transport alist; by default read the configured file.
-Return the decoded JSON object.  Redirects and non-loopback endpoints are
-rejected, no request body is sent, and both response time and size are bounded.
-Tests can fake this function without creating a network process."
-  (let* ((transport (or transport (bp/agent-graph--read-transport)))
-         (token (alist-get 'token transport))
-         (url-string (bp/agent-graph--request-url transport path)))
-    (unless (and (stringp token) (not (string-empty-p token)))
-      (user-error "Agent graph transport has no token"))
-    (let ((url-request-method "GET")
-          (url-request-data nil)
-          (url-request-extra-headers
-           `(("X-Agent-Graph-Token" . ,token)
-             ("Accept" . "application/json")))
-          (url-max-redirections 0)
-          (url-show-status nil)
-          buffer)
-      (setq buffer (url-retrieve-synchronously
-                    url-string t t bp/agent-graph-request-timeout))
-      (unless (buffer-live-p buffer)
-        (error "Agent graph GET timed out: %s" path))
-      (unwind-protect
-          (with-current-buffer buffer
-            (when (> (buffer-size) bp/agent-graph-request-max-bytes)
-              (error "Agent graph response exceeded %d bytes"
-                     bp/agent-graph-request-max-bytes))
-            (goto-char (point-min))
-            (unless (looking-at "HTTP/[0-9.]+ +\\([0-9]+\\)")
-              (error "Agent graph GET returned invalid HTTP response"))
-            (let ((status (string-to-number (match-string 1))))
-              (unless (<= 200 status 299)
-                (error "Agent graph GET %s failed: %s"
-                       path (bp/agent-graph--response-error buffer)))
-              (unless (re-search-forward "\r?\n\r?\n" nil t)
-                (error "Agent graph GET returned no HTTP body boundary"))
-              (json-read)))
-        (when (buffer-live-p buffer)
-          (kill-buffer buffer))))))
-
-;;;###autoload
-(defun bp/agent-graph-current-text (&optional transport)
-  "Return the server's pretty text rendering of the current agent graph.
-TRANSPORT is an optional already-parsed transport alist."
-  (let ((response (bp/agent-graph--request "/graph/text" transport))
-        text)
-    (setq text (alist-get 'text response))
-    (unless (stringp text)
-      (error "Agent graph /graph/text response did not contain text"))
-    text))
-
-(defun bp/agent-graph--stale-p (transport)
-  "Return non-nil when the collector behind TRANSPORT runs outdated code.
-Its health reports whether the code it loaded still matches the files on
-disk; a collector from before that report existed is outdated too.  When
-health cannot be read, say nothing: a restart would not be justified."
-  (condition-case nil
-      (not (eq (alist-get 'code_current
-                          (bp/agent-graph--request "/graph/health" transport))
-               t))
-    (error nil)))
-
-(defun bp/agent-graph--current-transport ()
-  "Start the collector if needed, restart it if outdated, return its transport.
-Only a collector this Emacs owns is restarted; one started elsewhere is
-reused and its owner is told it is outdated."
-  (let* ((process (bp/agent-graph-start))
-         (transport (bp/agent-graph--await-transport process)))
-    (when (bp/agent-graph--stale-p transport)
-      (if (and (processp process)
-               (process-get process 'bp/agent-graph-owned)
-               (process-live-p process))
-          (progn
-            (message "Agent graph collector runs older code; restarting it")
-            (bp/agent-graph-stop)
-            (setq process (bp/agent-graph-start)
-                  transport (bp/agent-graph--await-transport process)))
-        (message "Agent graph collector runs older code, but this Emacs did \
-not start it; restart it where it was started")))
-    transport))
+(defun bp/agent-graph--start ()
+  "Start the graph window as a child of this Emacs and return its process.
+The window takes commands on its stdin and closes when stdin does, so it
+never outlives this Emacs."
+  (let* ((program (bp/agent-graph--executable))
+         (process (make-process
+                   :name "agent-graph"
+                   :command (list program "--emacs" "--outbox"
+                                  (expand-file-name bp/agent-graph-outbox-root))
+                   :buffer (bp/agent-graph--diagnostics)
+                   :connection-type 'pipe
+                   :noquery t
+                   :sentinel (lambda (process event)
+                               (bp/agent-graph--diagnose "Graph window %s: %s"
+                                                         (process-name process) event)))))
+    (process-put process 'bp/agent-graph-built
+                 (file-attribute-modification-time (file-attributes program)))
+    (setq bp/agent-graph--window process)))
 
 ;;;###autoload
 (defun bp/agent-graph-view ()
-  "Ensure a current collector is running, then browse its view URL.
-Start the collector when none is running, and restart one this Emacs
-started when it runs code older than the files on disk.  Startup is awaited
-only up to `bp/agent-graph-startup-timeout'; all collector stdout and stderr
-stay out of the model or terminal composer."
+  "Show the agent graph window, starting it when it is not running.
+A window running an older build than the one on disk is closed and started
+again from the new build."
   (interactive)
-  (let* ((transport (bp/agent-graph--current-transport))
-         (base (alist-get 'view_url transport))
-         (token (alist-get 'token transport))
-         ;; The collector answers a bare /graph with 401.  The bootstrap
-         ;; token is traded by the page for an HttpOnly cookie at once.
-         (view-url (cond ((not (stringp base)) nil)
-                         ((string-match-p "[?&]token=" base) base)
-                         ((stringp token)
-                          (format "%s?token=%s" base (url-hexify-string token))))))
-    (unless view-url
-      (error "Agent graph transport has no usable view_url"))
-    (bp/agent-graph--local-url view-url)
-    (browse-url view-url)
-    view-url))
+  (let ((process (bp/agent-graph--live-p)))
+    (when (and process (bp/agent-graph--outdated-p process))
+      (bp/agent-graph-stop)
+      (setq process nil))
+    (if process
+        (process-send-string process "raise\n")
+      (setq process (bp/agent-graph--start)))
+    process))
+
+;;;###autoload
+(defun bp/agent-graph-stop ()
+  "Close the graph window this Emacs started.  Return non-nil if one was open."
+  (interactive)
+  (let ((process (bp/agent-graph--live-p)))
+    (setq bp/agent-graph--window nil)
+    (when process
+      ;; Closing stdin is the window's quit command.
+      (process-send-eof process)
+      t)))
+
+;;;###autoload
+(defun bp/agent-graph-current-text (&optional at)
+  "Return a text summary of the agent graph, as of AT when non-nil.
+AT is a time string the program accepts, such as 2026-12-15T09:30:00Z."
+  (with-temp-buffer
+    (let ((status (apply #'call-process (bp/agent-graph--executable) nil
+                         (list t nil) nil
+                         "--text" "--outbox" (expand-file-name bp/agent-graph-outbox-root)
+                         (and at (list "--at" at)))))
+      (unless (equal status 0)
+        (error "Agent graph text failed (%s): %s" status (buffer-string)))
+      (buffer-string))))
 
 (defun bp/agent-graph--install-pi-extension ()
   "Atomically install the bundled Pi extension with mode 0600 and return its path.
@@ -425,14 +186,13 @@ operation is idempotent and self-healing.  No other Pi file is touched."
 
 ;;;###autoload
 (defun bp/agent-graph-install ()
-  "Install the bundled Pi extension and start the local graph collector.
-This command is explicit; loading `agent-graph' never installs or starts
-anything.  Return the collector child process."
+  "Install the bundled Pi extension, so Pi agents journal graph events.
+This command is explicit; loading `agent-graph' never installs anything.
+Return the installed file."
   (interactive)
-  (bp/agent-graph--install-pi-extension)
-  (prog1 (bp/agent-graph-start)
+  (prog1 (bp/agent-graph--install-pi-extension)
     (when (called-interactively-p 'interactive)
-      (message "Agent graph Pi extension installed; collector starting"))))
+      (message "Agent graph Pi extension installed"))))
 
 ;;;; Emacs control-plane journal
 
