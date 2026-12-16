@@ -971,6 +971,15 @@ at the latest event the buffer follows new events as they arrive, and anywhere
 else it stays put. Without `dot` on `exec-path` it says so and shows the
 source.
 
+**The graph is drawn in the theme's colours, read at every render.** Graphviz
+defaults to black on white, which is a glaring card in a dark theme. The page,
+ink and font go to `dot` as command-line defaults (`-Gbgcolor`, `-Nfontcolor`,
+…), so any colour the agent's DOT sets itself still wins. The current step is
+filled with the dashboard's step colour, with black or white text chosen by
+`color-dark-p` rather than the theme's ink, which can be the same lightness as
+the fill; visited steps are a tint of `success` mixed into the background, and
+jumps are `error`. Colours are taken from faces, never hardcoded.
+
 ## Locks — agents taking turns on a shared resource
 
 `emacs-lock acquire|wait|release|list` lets agents take turns on something only
