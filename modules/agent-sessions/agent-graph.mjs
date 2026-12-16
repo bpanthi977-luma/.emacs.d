@@ -474,7 +474,9 @@ export class GraphStore extends EventEmitter {
     }
     if (accepted) {
       this.version++;
-      this.emit("change",this.query(),{accepted,duplicates});
+      // Listeners only learn that the graph changed; one that wants it
+      // queries. Projecting here would cost a whole replay per ingest.
+      this.emit("change",{accepted,duplicates});
     }
     return {accepted,duplicates};
   }
@@ -559,18 +561,60 @@ export class GraphStore extends EventEmitter {
     try {
       // null means load the journal inside the caller's transaction, not no
       // events. Only an explicitly supplied empty array means project zero.
-      const rows = events==null ? this.rows({limit:10000000}) : events;
-      const projection = projectEvents(rows.map(row=>this.publicEvent(row)),{reconcile:false});
-      this.db.exec("DELETE FROM agent_instances;DELETE FROM graph_edges;");
-      for(const node of Object.values(projection.nodes)) {
-        this.db.prepare(`INSERT INTO agent_instances VALUES(?,?,?,?,?,?,?,?)`).run(
-          node.id,node.root_trace_id,node.parent_instance_id,node.runtime_type,node.label,
-          JSON.stringify(node),node.first_seen_at,node.last_event_at);
-      }
-      for(const edge of projection.edges) this.db.prepare("INSERT INTO graph_edges VALUES(?,?,?,?,?)")
-        .run(edge.kind,edge.id,edge.first_at,edge.last_at,JSON.stringify(edge));
+      const projection = projectEvents(events==null ? this.journal().entries.map(entry=>entry.event)
+        : events.map(row=>this.publicEvent(row)),{reconcile:false});
+      // Every ingest lands here, so rewriting all 9.5k agents and 16k edges
+      // each time blocked the collector for a second. Only rows whose state
+      // changed are written, compared against what the tables hold, so a
+      // table edited behind our back is still repaired.
+      const sync=(table,keyOf,rows,write,remove)=>{
+        const stored=new Map(this.db.prepare(table).all().map(row=>[row.key,row.data]));
+        for(const row of rows) {
+          const key=keyOf(row),data=JSON.stringify(row);
+          if(stored.get(key)!==data) write(row,data);
+          stored.delete(key);
+        }
+        for(const key of stored.keys()) remove(key);
+      };
+      const putNode=this.db.prepare(`INSERT OR REPLACE INTO agent_instances VALUES(?,?,?,?,?,?,?,?)`);
+      const dropNode=this.db.prepare("DELETE FROM agent_instances WHERE agent_instance_id=?");
+      sync("SELECT agent_instance_id AS key,current_state_json AS data FROM agent_instances",
+        node=>node.id,Object.values(projection.nodes),
+        (node,data)=>putNode.run(node.id,node.root_trace_id,node.parent_instance_id,node.runtime_type,node.label,
+          data,node.first_seen_at,node.last_event_at),
+        key=>dropNode.run(key));
+      const putEdge=this.db.prepare("INSERT OR REPLACE INTO graph_edges VALUES(?,?,?,?,?)");
+      const dropEdge=this.db.prepare("DELETE FROM graph_edges WHERE edge_kind||char(0)||edge_id=?");
+      sync("SELECT edge_kind||char(0)||edge_id AS key,state_json AS data FROM graph_edges",
+        edge=>`${edge.kind}\0${edge.id}`,projection.edges,
+        (edge,data)=>putEdge.run(edge.kind,edge.id,edge.first_at,edge.last_at,data),
+        key=>dropEdge.run(key));
       if(ownTransaction) this.db.exec("COMMIT");
     } catch(error) { if(ownTransaction) this.db.exec("ROLLBACK"); throw error; }
+  }
+  /** The parsed journal in replay order, kept in memory between queries.
+   *
+   * Every query replays the journal from the start, and reading and parsing
+   * 110k rows from SQLite took longer than the replay itself. So the parsed
+   * events stay here and a query reads only rows added since. The cache is
+   * checked against the table's newest sequence and row count, so rows added
+   * or removed by anyone else, or a rolled-back ingest, start it over. */
+  journal() {
+    const head=this.db.prepare("SELECT coalesce(max(sequence),0) AS last,count(*) AS count FROM graph_events").get();
+    let cache=this.journalCache;
+    if(cache&&cache.last===head.last&&cache.count===head.count) return cache;
+    if(!cache||head.last<cache.last||head.count<cache.count) cache={entries:[],last:0,count:0};
+    const rows=this.db.prepare("SELECT * FROM graph_events WHERE sequence>? ORDER BY sequence").all(cache.last);
+    let entries=cache.entries.concat(rows.map(row=>({at:row.occurred_at,sequence:row.sequence,event:this.publicEvent(row)})));
+    if(entries.length!==head.count) // a row disappeared below the newest: read it all again
+      entries=this.db.prepare("SELECT * FROM graph_events").all()
+        .map(row=>({at:row.occurred_at,sequence:row.sequence,event:this.publicEvent(row)}));
+    // Replay order is time, then arrival; a late outbox brings old times.
+    const before=(a,b)=>a.at<b.at||a.at===b.at&&a.sequence<b.sequence;
+    if(entries.some((entry,i)=>i&&before(entry,entries[i-1]))) entries.sort((a,b)=>before(a,b)?-1:before(b,a)?1:0);
+    this.journalCache={entries,last:head.last,count:head.count,stamp:(this.journalCache?.stamp||0)+1};
+    this.projections=new Map();
+    return this.journalCache;
   }
   /** How many events fell in each of `bins' equal slices of [start, end]
    * (default: the whole journal), for the timeline's tick marks. */
@@ -611,8 +655,26 @@ export class GraphStore extends EventEmitter {
   }
   query(options={}) {
     if(options.at && !validTime(options.at)) throw new Error(`Invalid at: ${options.at}`);
-    const rows=this.rows({at:options.at,kind:options.kind,agent:options.agent,limit:options.limit||10000000});
-    return projectEvents(rows.map(row=>this.publicEvent(row)),{at:options.at,reconcile:options.reconcile});
+    if(options.kind||options.agent||options.limit) {
+      const rows=this.rows({at:options.at,kind:options.kind,agent:options.agent,limit:options.limit||10000000});
+      return projectEvents(rows.map(row=>this.publicEvent(row)),{at:options.at,reconcile:options.reconcile});
+    }
+    // Scrubbing and playback ask for the same few moments again and again,
+    // and an agent's detail is asked for at the moment just drawn, so recent
+    // replays are kept until the journal changes. The live graph is checked
+    // against running processes, so it is kept only for a second.
+    const at=options.at?validTime(options.at):null,journal=this.journal();
+    const live=!at&&options.reconcile!==false;
+    const key=`${at}|${options.reconcile!==false}`,hit=this.projections.get(key);
+    if(hit&&(!live||Date.now()-hit.made<1000)) {
+      this.projections.delete(key);this.projections.set(key,hit);return hit.graph;
+    }
+    let end=journal.entries.length;
+    if(at) {let low=0;while(low<end) {const mid=(low+end)>>1;if(journal.entries[mid].at<=at)low=mid+1;else end=mid;}}
+    const graph=projectEvents(journal.entries.slice(0,end).map(entry=>entry.event),{at:options.at,reconcile:options.reconcile});
+    this.projections.set(key,{graph,made:Date.now()});
+    while(this.projections.size>6) this.projections.delete(this.projections.keys().next().value);
+    return graph;
   }
 }
 
