@@ -244,6 +244,10 @@ plan, code, test, done"
                     (bp/agent-sessions--workflow-line
                      (list :name "fix" :status 'open) ""))))))
 
+(defconst bp/agent-workflow-test--colors
+  '(:bg "#292b2e" :fg "#b2b2b2" :current "#a45bad" :current-text "#ffffff"
+        :visited "#44602e" :jump "#e0211d"))
+
 (ert-deftest bp/agent-workflow-decoration-highlights-and-still-parses ()
   (let* ((graph (bp/agent-workflows-parse-dot bp/agent-workflow-test--graph))
          (visits (make-hash-table :test 'equal)))
@@ -251,18 +255,49 @@ plan, code, test, done"
     (puthash "plan" 1 visits)
     (let ((dot (bp/agent-workflows--decorate
                 bp/agent-workflow-test--graph graph "code" visits
-                '(("code" . "plan")))))
+                '(("code" . "plan")) bp/agent-workflow-test--colors)))
       (should (string-match-p
-               "\"code\" \\[style=filled fillcolor=\"#ffd166\" penwidth=2.5 xlabel=\"×2\"\\]"
+               (regexp-quote "\"code\" [style=filled fillcolor=\"#a45bad\" \
+fontcolor=\"#ffffff\" color=\"#a45bad\" penwidth=2.5 xlabel=\"×2\"]")
                dot))
-      (should (string-match-p "\"plan\" \\[style=filled fillcolor=\"#cde6c7\"\\]"
-                              dot))
-      (should (string-match-p "\"code\" -> \"plan\" \\[style=dashed" dot))
+      (should (string-match-p
+               (regexp-quote "\"plan\" [style=filled fillcolor=\"#44602e\" \
+fontcolor=\"#b2b2b2\"]")
+               dot))
+      (should (string-match-p
+               (regexp-quote "\"code\" -> \"plan\" [style=dashed color=\"#e0211d\"")
+               dot))
       ;; The agent's own statements are kept, and the result is still DOT
       ;; with the same nodes.
       (should (string-match-p "label=\"fails\"" dot))
       (should (equal (plist-get graph :nodes)
                      (plist-get (bp/agent-workflows-parse-dot dot) :nodes))))))
+
+(ert-deftest bp/agent-workflow-colors-follow-the-theme ()
+  ;; Colours a batch Emacs's terminal palette has exactly: it would snap
+  ;; any other to the nearest one it does have.
+  (cl-letf (((symbol-function 'face-attribute)
+             (lambda (face attribute &rest _)
+               (pcase (list face attribute)
+                 ('(default :background) "#ffffff")
+                 ('(default :foreground) "#0000ff")
+                 ('(success :foreground) "#00ff00")
+                 ('(error :foreground) "#ff0000")
+                 ('(bp/agent-session-workflow-step :foreground) "#ffff00")
+                 (_ 'unspecified)))))
+    (let ((colors (bp/agent-workflows--colors)))
+      (should (equal "#ffffff" (plist-get colors :bg)))
+      (should (equal "#0000ff" (plist-get colors :fg)))
+      (should (equal "#ffff00" (plist-get colors :current)))
+      ;; Black reads on a light fill, white on a dark one.
+      (should (equal "#000000" (plist-get colors :current-text)))
+      (should (equal "#b2ffb2" (plist-get colors :visited)))
+      (should (equal "#ff0000" (plist-get colors :jump))))
+    ;; A face with no colour set falls back rather than failing.
+    (should (equal "#123456" (bp/agent-workflows--face-color
+                              'bold :foreground "#123456"))))
+  (should (equal "#000000" (bp/agent-workflows--mix "#000000" "#ffffff" 0)))
+  (should (equal "#ffffff" (bp/agent-workflows--mix "#000000" "#ffffff" 1))))
 
 (ert-deftest bp/agent-workflow-buffer-steps-through-history ()
   (bp/agent-workflow-test--with-session
