@@ -225,24 +225,47 @@ plan, code, test, done"
     (setq bp/agent-sessions--state-column-content-width 30)
     (should (= 31 (bp/agent-sessions--state-column-width)))))
 
-(ert-deftest bp/agent-workflow-line-shows-recent-steps ()
-  (let* ((visits (make-hash-table :test 'equal))
-         (workflow (list :name "fix" :status 'open
-                         :path '("a" "b" "c" "d" "e" "f" "g")
-                         :comment "why\nmore")))
-    (should (equal "  ◆ fix  … → b → c → d → e → f → g  — why\n"
-                   (substring-no-properties
-                    (bp/agent-sessions--workflow-line workflow "  "))))
-    (should (equal "◇ fix  a  (closed)\n"
-                   (substring-no-properties
-                    (bp/agent-sessions--workflow-line
-                     (list :name "fix" :status 'closed :path '("a")
-                           :visits visits)
-                     ""))))
-    (should (equal "◆ fix  not started\n"
-                   (substring-no-properties
-                    (bp/agent-sessions--workflow-line
-                     (list :name "fix" :status 'open) ""))))))
+(defun bp/agent-workflow-test--line (content path &optional status comment)
+  "The plain dashboard line for a workflow over CONTENT that took PATH."
+  (substring-no-properties
+   (bp/agent-sessions--workflow-line
+    (list :name "fix" :status (or status 'open) :content content :path path
+          :comment comment)
+    "")))
+
+(ert-deftest bp/agent-workflow-line-shows-past-current-and-future ()
+  ;; A plain chain: the past, the current step in brackets, what remains.
+  (should (equal "◆ fix  edit → test → [suite] → commit → done\n"
+                 (bp/agent-workflow-test--line
+                  "digraph { edit -> test -> suite -> commit -> done }"
+                  '("edit" "test" "suite"))))
+  ;; Branches show at most two alternatives, and the line stops at five
+  ;; arrows, the last one to `…'.
+  (should (equal "◆ fix  edit → test → [suite] → [f1|f2] → [f3|f4|…] → …  — why\n"
+                 (bp/agent-workflow-test--line
+                  "digraph { edit -> test -> suite -> {f1 f2}; f1 -> {f3 f4};
+                             f2 -> f5; f3 -> f6 -> f7 }"
+                  '("edit" "test" "suite") 'open "why\nmore")))
+  ;; A long past gives way to the future, keeping two steps of context.
+  (should (equal "◆ fix  … → c → d → [e] → f → …\n"
+                 (bp/agent-workflow-test--line
+                  "digraph { a -> b -> c -> d -> e -> f -> g -> h }"
+                  '("a" "b" "c" "d" "e"))))
+  ;; At the end of the plan the past gets all five arrows.
+  (should (equal "◆ fix  … → c → d → e → f → [g]\n"
+                 (bp/agent-workflow-test--line
+                  "digraph { a -> b -> c -> d -> e -> f -> g }"
+                  '("a" "b" "c" "d" "e" "f" "g"))))
+  ;; Not started: the plan from its first steps.
+  (should (equal "◆ fix  not started: plan → code → test → [done|code] → test → …\n"
+                 (bp/agent-workflow-test--line
+                  "digraph { plan -> code -> test -> done; test -> code }" nil)))
+  ;; Closed: only where it went, no brackets and no future.
+  (should (equal "◇ fix  a → b  (closed)\n"
+                 (bp/agent-workflow-test--line "digraph { a -> b -> c }"
+                                               '("a" "b") 'closed)))
+  (should (equal "◆ fix  not started\n"
+                 (bp/agent-workflow-test--line "digraph { a -> }" nil))))
 
 (defconst bp/agent-workflow-test--colors
   '(:bg "#292b2e" :fg "#b2b2b2" :current "#a45bad" :current-text "#ffffff"
