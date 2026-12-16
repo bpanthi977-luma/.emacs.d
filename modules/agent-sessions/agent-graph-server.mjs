@@ -7,6 +7,20 @@ import { fileURLToPath } from "node:url";
 import { GraphStore, ConflictError, httpJson, validTime } from "./agent-graph.mjs";
 
 const ownDir=path.dirname(fileURLToPath(import.meta.url));
+/** A fingerprint of the collector's own code on disk.  Node loads modules
+ * once, so a collector that outlives an edit keeps running the old code;
+ * comparing the fingerprint it loaded with the files now on disk tells Emacs
+ * when to restart it.  The page files are served from disk on every request
+ * and need no restart, so they are not part of it. */
+export function codeVersion() {
+  const hash=crypto.createHash("sha256");
+  for(const name of ["agent-graph-server.mjs","agent-graph.mjs"]) {
+    try {hash.update(name+"\0").update(fs.readFileSync(path.join(ownDir,name)));}
+    catch {hash.update(name+"\0missing");}
+  }
+  return hash.digest("hex").slice(0,16);
+}
+const loadedCode=codeVersion();
 function esc(text) { return String(text).replace(/[&<>"']/g,ch=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[ch]); }
 export function formatGraph(graph) {
   const lines=[`Agent graph — ${graph.range.at ? `at ${graph.range.at}` : "current"} — ${graph.counts.nodes} nodes, ${graph.counts.edges} relationships`, ""];
@@ -140,7 +154,7 @@ export class GraphServer {
   async handle(request,response) {
     const pathname=new URL(request.url,this.url()).pathname;
     if(pathname==="/graph/health") return this.respond(response,200,{ok:true,schema_version:1,
-      file:this.file,outbox_root:this.outboxRoot});
+      file:this.file,outbox_root:this.outboxRoot,code:loadedCode,code_current:codeVersion()===loadedCode});
     if(pathname==="/favicon.ico") {response.writeHead(204);return response.end();}
     if(pathname==="/graph/app.js" || pathname==="/graph/app.css") {
       const file=pathname.endsWith("app.js")?"agent-graph-view.js":"agent-graph-view.css";

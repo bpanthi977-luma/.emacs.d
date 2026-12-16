@@ -346,14 +346,45 @@ TRANSPORT is an optional already-parsed transport alist."
       (error "Agent graph /graph/text response did not contain text"))
     text))
 
+(defun bp/agent-graph--stale-p (transport)
+  "Return non-nil when the collector behind TRANSPORT runs outdated code.
+Its health reports whether the code it loaded still matches the files on
+disk; a collector from before that report existed is outdated too.  When
+health cannot be read, say nothing: a restart would not be justified."
+  (condition-case nil
+      (not (eq (alist-get 'code_current
+                          (bp/agent-graph--request "/graph/health" transport))
+               t))
+    (error nil)))
+
+(defun bp/agent-graph--current-transport ()
+  "Start the collector if needed, restart it if outdated, return its transport.
+Only a collector this Emacs owns is restarted; one started elsewhere is
+reused and its owner is told it is outdated."
+  (let* ((process (bp/agent-graph-start))
+         (transport (bp/agent-graph--await-transport process)))
+    (when (bp/agent-graph--stale-p transport)
+      (if (and (processp process)
+               (process-get process 'bp/agent-graph-owned)
+               (process-live-p process))
+          (progn
+            (message "Agent graph collector runs older code; restarting it")
+            (bp/agent-graph-stop)
+            (setq process (bp/agent-graph-start)
+                  transport (bp/agent-graph--await-transport process)))
+        (message "Agent graph collector runs older code, but this Emacs did \
+not start it; restart it where it was started")))
+    transport))
+
 ;;;###autoload
 (defun bp/agent-graph-view ()
-  "Ensure the collector is starting, then browse its transport's view URL.
-Startup is awaited only up to `bp/agent-graph-startup-timeout'; all collector
-stdout and stderr stay out of the model or terminal composer."
+  "Ensure a current collector is running, then browse its view URL.
+Start the collector when none is running, and restart one this Emacs
+started when it runs code older than the files on disk.  Startup is awaited
+only up to `bp/agent-graph-startup-timeout'; all collector stdout and stderr
+stay out of the model or terminal composer."
   (interactive)
-  (let* ((process (bp/agent-graph-start))
-         (transport (bp/agent-graph--await-transport process))
+  (let* ((transport (bp/agent-graph--current-transport))
          (base (alist-get 'view_url transport))
          (token (alist-get 'token transport))
          ;; The collector answers a bare /graph with 401.  The bootstrap
