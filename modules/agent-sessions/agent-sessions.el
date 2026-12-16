@@ -1233,7 +1233,18 @@ indentation conveys the relationship."
          (base "    ")
          (folder (and (not bp/agent-sessions-group-by-folder)
                       (bp/agent-sessions--folder
-                       (bp/agent-sessions--folder-for-session session)))))
+                       (bp/agent-sessions--folder-for-session session))))
+         ;; A child placed under a parent in another worktree: the worktree
+         ;; heading above it is the parent's, so the row names its own.  The
+         ;; folder view has a worktree column already.
+         (elsewhere (and (not bp/agent-sessions-group-by-folder)
+                         (plist-get entry :group-session)
+                         (not (equal (bp/agent-sessions--canonical-path
+                                      (plist-get session :worktree-path))
+                                     (bp/agent-sessions--canonical-path
+                                      (plist-get (plist-get entry :group-session)
+                                                 :worktree-path))))
+                         (bp/agent-sessions--session-worktree-name session))))
     ;; Record what this row *shows*, for `N'/`P' (see the variable's docstring).
     (push (cons (line-beginning-position) status) bp/agent-sessions--row-status)
     (magit-insert-section (bp/agent-session-row id)
@@ -1253,8 +1264,9 @@ indentation conveys the relationship."
                  (bp/agent-locks--pad (bp/agent-locks--session-marker id session)
                                       bp/agent-sessions--lock-column-width))
          (bp/agent-sessions--session-state session)
-         (format "%s%s%s%s%s\n"
+         (format "%s%s%s%s%s%s\n"
                  title
+                 (if elsewhere (format "  @%s" elsewhere) "")
                  (bp/agent-orchestration--row-badge id)
                  (if folder (format "  [%s]" (plist-get folder :name)) "")
                  (if (and branched-from (not suppress-parent-note))
@@ -4877,13 +4889,51 @@ same path under another session by magit's parent chain."
   (dolist (file (bp/agent-sessions--session-files session))
     (bp/agent-sessions--insert-file file indent)))
 
+(defun bp/agent-sessions--place-children (entries)
+  "Return ENTRIES with each child placed where its parent is.
+A session whose `:branched-from' parent is another live entry gets a
+`:group-session': the session of its topmost live ancestor.  Grouping into
+repos, worktrees and folders reads that instead of the child's own session,
+so a worker started in another worktree still renders nested under the agent
+that started it, which `--insert-entries' can do only within one group.  The
+row itself still describes the child.  Parents resolve to a *different* entry
+carrying the id, and a visited set ends cycles, exactly as in
+`bp/agent-sessions--insert-entries'."
+  (let ((by-sid (make-hash-table :test 'equal)))
+    (dolist (e entries)
+      (when-let ((sid (plist-get (plist-get e :session) :agent-session-id)))
+        (push e (gethash sid by-sid))))
+    (cl-labels ((parent-of (e)
+                  (let ((psid (car (plist-get (plist-get e :session)
+                                              :branched-from))))
+                    (and psid
+                         (seq-find (lambda (c) (not (eq c e)))
+                                   (gethash psid by-sid))))))
+      (mapcar
+       (lambda (e)
+         (let ((top e) (visited (list e)) next)
+           (while (and (setq next (parent-of top))
+                       (not (memq next visited)))
+             (push next visited)
+             (setq top next))
+           (if (eq top e)
+               e
+             (append (list :group-session (plist-get top :session)) e))))
+       entries))))
+
+(defun bp/agent-sessions--group-session (entry)
+  "The session that decides ENTRY's repo, worktree and folder group."
+  (or (plist-get entry :group-session) (plist-get entry :session)))
+
 (defun bp/agent-sessions--build-tree (entries)
-  "Group live ENTRIES into repos, with worktrees in the non-folder view."
+  "Group live ENTRIES into repos, with worktrees in the non-folder view.
+Children are grouped with their parent; see `bp/agent-sessions--place-children'."
+  (setq entries (bp/agent-sessions--place-children entries))
   (let ((repos
          (mapcar
           (lambda (rg)
             (let* ((rentries (cdr rg))
-                   (session (plist-get (car rentries) :session))
+                   (session (bp/agent-sessions--group-session (car rentries)))
                    (root (bp/agent-sessions--session-repo session)))
               (append
                (list :name (or (plist-get session :repo) "?")
@@ -4895,11 +4945,12 @@ same path under another session by magit's parent chain."
                         (seq-group-by
                          (lambda (e)
                            (bp/agent-sessions--canonical-path
-                            (plist-get (plist-get e :session) :worktree-path)))
+                            (plist-get (bp/agent-sessions--group-session e)
+                                       :worktree-path)))
                          rentries)))))))
           (seq-group-by
            (lambda (e) (bp/agent-sessions--session-repo
-                        (plist-get e :session)))
+                        (bp/agent-sessions--group-session e)))
            entries))))
     (if (not bp/agent-sessions-group-by-folder)
         (if bp/agent-sessions-sort-by-activity
@@ -4972,7 +5023,7 @@ same path under another session by magit's parent chain."
   (seq-filter (lambda (entry)
                 (equal (plist-get folder :id)
                        (bp/agent-sessions--folder-for-session
-                        (plist-get entry :session))))
+                        (bp/agent-sessions--group-session entry))))
               entries))
 
 (defun bp/agent-sessions--insert-folder (folder entries)
@@ -4980,7 +5031,7 @@ same path under another session by magit's parent chain."
   (let* ((id (plist-get folder :id))
          (members (bp/agent-sessions--folder-entries folder entries))
          (repo-key (bp/agent-sessions--session-repo
-                    (plist-get (car entries) :session))))
+                    (bp/agent-sessions--group-session (car entries)))))
     (magit-insert-section (bp/agent-session-folder id)
       (magit-insert-heading
         (propertize (format "  %s (%d)"
