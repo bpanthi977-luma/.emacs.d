@@ -12,7 +12,7 @@ code says *what* it does; this file records *why*, so the intent survives edits.
   `agent-sessions-pi-hook.ts` is the forwarder itself, copied into
   `~/.pi/agent/extensions/` by `bp/agent-sessions-install`.
 - `bin/` — commands agents run *inside* a session terminal: `emacs-share`
-  (see "Shared files"), `emacs-agent` (see "Orchestration") and `emacs-lock`
+  (see "Shared files" and "Workflows"), `emacs-agent` (see "Orchestration") and `emacs-lock`
   (see "Locks"). On every session terminal's PATH.
 - `skills/orca/` — the `/orca` skill an agent loads to learn orchestration, and
   the two guides `emacs-agent guide` serves.
@@ -916,6 +916,60 @@ the column has no width when no session qualifies, like the lock column.
 `PATH=<our bin>:<the PATH the terminal was going to inherit anyway>`, read from
 `process-environment`. Building it from any other source could silently shrink
 the shell's PATH.
+
+## Workflows — an agent's plan, and where it is in it
+
+`emacs-share workflow --name N` lets an agent share a sequence of steps (or a
+plan with loops and branches) as a Graphviz DOT digraph, then report each step
+it enters with `--state STEP [--comment …]` and end it with `--close`. It
+exists because "where is the agent in what it said it would do" was otherwise
+only answerable by reading its terminal.
+
+**DOT, because it is the common directed-graph format.** Agents write it
+correctly without a spec, node ids are already separate from `label=`, and
+Graphviz does the layout, which is the hard part of drawing a graph. Ids are
+what the state column shows, so they should be short; prose goes in labels.
+The package parses only enough of DOT to validate: node ids, edges, and where
+the closing brace is. Attribute values are skipped.
+
+**One append-only event log, everything else derived.** `workflow_events`
+holds `define` (a snapshot of the DOT, never a path: history needs the graph as
+it was, and stdin has no path), `state` (the step entered and its comment),
+`close` and `dismiss`. Current step, visit counts, the recent path and the
+graph buffer's history are all folded from the same rows, so they cannot
+disagree. Rows are keyed by the session's durable identity, exactly as shared
+files are, and collapsed onto the agent id the same way.
+
+- **`--name` is mandatory.** An implicit "most recent workflow" would make a
+  `--state` from an agent juggling two workflows land on the wrong one.
+- **Setting a state means entering that step.** So a workflow should end in a
+  `done` node, or its last step never reads as finished.
+- **A step must be a node of the current graph; a missing edge is not
+  refused.** An unknown id is an agent error and is rejected with the list of
+  ids. A jump with no edge is real information, that the agent left its plan,
+  so it is recorded, reported back, and drawn dashed. Refusing it would only
+  push agents to edit the graph to get past the check.
+- **Re-sharing a name replaces the graph and continues the history.** Visit
+  counts are per node id across the whole history, so a re-plan does not reset
+  a loop counter. The description is replaced only when a new one is given.
+
+**Open, closed, removed.** An open workflow's current step joins the session
+row's state column (`LEARN|test|review`), and the column widens per render if
+the steps need it. A closed one leaves the column but keeps its line under the
+session, marked closed, until `k` removes it. `k` on an open workflow closes it.
+Removal is a `dismiss` event, not a delete: re-sharing or entering a step
+reopens the workflow with its whole history, the same as re-sharing after a
+close. Workflows are not unread items; they carry no highlight, because a
+state change every few minutes would be noise.
+
+**The graph buffer splices highlighting into the agent's own DOT.** Attribute
+statements appended before the closing brace merge into earlier ones, so the
+agent's labels and shapes survive while the current step is filled strongly,
+visited ones lightly, repeat visits get an `×N` xlabel, and jumps a dashed
+edge. `n`/`p` walk the event history (steps, graph replacements, the close);
+at the latest event the buffer follows new events as they arrive, and anywhere
+else it stays put. Without `dot` on `exec-path` it says so and shows the
+source.
 
 ## Locks — agents taking turns on a shared resource
 
