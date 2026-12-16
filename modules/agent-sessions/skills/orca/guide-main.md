@@ -80,6 +80,7 @@ emacs-agent wait --timeout 90
 emacs-agent send --to 11588-42 --type answer --subject "Use approach B" --body "..."
 emacs-agent send-and-wait --to 11588-42 --subject "Follow-up" --body "..."
 emacs-agent list                          # your workers and their live status
+emacs-agent close --to 11588-42           # finished with it: end it, keep it resumable
 ```
 
 ## 1. Choose where each worker runs — this is the decision that matters
@@ -364,8 +365,13 @@ emacs-agent send --to <address> --from ~/agents/reviewer --subject "..."
 - The human can jump into any worker's terminal (`RET`) and talk to it directly.
   So a worker may have been redirected by them without telling you — if a report
   contradicts your brief, believe the report.
-- Killing a worker's terminal is the human's call, not yours. There is no kill
-  verb: when you are finished with a worker, leave it idle and say so.
+- When you are finished with a worker, close it:
+  `emacs-agent close --to <worker>`. That ends its agent and terminal, and the
+  dashboard moves it into a folded `closed agents (N)` section under your row,
+  from where the human can resume it with `RET` (it comes back as your worker).
+  Only close a worker whose result you have, and that has nothing left to do:
+  the human may still be talking to it. You can close only workers you
+  started; any other terminal is the human's to close.
 
 ## Limits worth knowing
 

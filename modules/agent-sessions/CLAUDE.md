@@ -118,12 +118,13 @@ so it and `C-x k` land in the same place.
 | ending | what fired | means |
 |---|---|---|
 | `killed` | `kill-buffer-hook` | you closed it |
+| `closed` | `emacs-agent close`, then `kill-buffer-hook` | its coordinator closed it |
 | `agent-exit` | `SessionEnd` | agent quit, terminal lives on |
 | `superseded` | a new agent id in the same terminal | previous one ended unheard |
 | `emacs-exit` | `kill-emacs-hook` | Emacs quit with it running |
 | `crash` | nothing — found open at the next startup | Emacs died |
 
-`R` offers the first three ("you ended it"), restore-previous the last two
+`R` offers the first four ("you ended it"), restore-previous the last two
 ("it was taken from you"). **Crash detection asks whether the owning Emacs is
 still running.** A row left open belongs to a dead Emacs only if the pid at the
 front of its terminal id (`PID-COUNTER`) no longer names a running Emacs. The
@@ -390,7 +391,7 @@ per-refresh work off the git path.
 
 `bin/emacs-agent` lets an agent start another agent in another worktree and
 block until it reports. Its verbs are spawn, send, send-and-wait, check, wait,
-list, and worktrees. It reaches Emacs the way `emacs-share`
+close, list, and worktrees. It reaches Emacs the way `emacs-share`
 does, and returns its failures as the printed value for the same reason.
 Like `emacs-share`, it identifies a Codex caller by `CODEX_THREAD_ID`, not
 `EMACS_AGENT_SESSION_ID`. Codex runs tool commands in its shared app-server
@@ -453,6 +454,32 @@ reason a list of them would be wrong within a release; the spawn line echoes the
 model instead, so a worker that dies at launch has a spelling to check. Old
 single-`%s` templates still render, since `format-spec` is only reached when the
 template actually uses the new placeholders.
+
+**Closing a worker ends it, and the log is what remembers it.**
+`emacs-agent close --to WORKER` kills the worker's terminal, which ends its
+agent, so finished workers stop costing a terminal each. Only the worker's
+coordinator may close it: the terminal recorded in
+`bp/agent-orchestration-coordinator`, or, for a coordinator restored since,
+the session whose durable id is the worker's `:branched-from` parent. A row
+with a parent but no coordinator is a `b` fork, which the user started, so
+its parent may not close it. Before the kill, the terminal's latest log row
+gets `close_reason = 'closed'`, and the `killed` update that the kill hook
+then runs touches only open rows, so the two never fight.
+
+The dashboard lists a coordinator's closed workers in a `closed agents (N)`
+section after its live ones, folded by default. Those rows are not live
+sessions, which the ephemerality rule reserves rows for. What they show is the
+log's record of an ending, like `R`'s list placed under the parent, and they
+read `closed`, never a live status. A row counts while it is its session's
+latest, so resuming it (which logs a new row at once) takes it off, and
+closing it again puts it back. The render path reads only the working copy
+`bp/agent-orchestration--closed`. That copy is reloaded when the database
+opens, on a close, on a resume, and when any terminal dies, since a resumed
+worker ending some other way changes which of its rows is latest. `RET`
+resumes through `--restore-row` with the parent as coordinator again (the
+revival path's worker environment plus `--mark-worker`), so the worker
+reports to the parent as before. A coordinator that is not running shows no
+section; its closed workers are still in `R`.
 
 **Spawning restores the window configuration.** `+` showing its new terminal is
 right because the user asked for it; three background spawns rearranging the
