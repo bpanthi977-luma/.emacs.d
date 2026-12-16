@@ -1089,11 +1089,18 @@ queue consumption calls this function without a reason."
   (let ((n (bp/agent-orchestration--pending-count id)))
     (if (> n 0) (format "  ✉%d" n) "")))
 
+(defvar-local bp/agent-sessions--state-column-content-width 0
+  "Widest state column text in the current dashboard render.
+A session's column holds its state and the current step of each open
+workflow, `LEARN|test|review', which can outgrow the widest state.")
+
 (defun bp/agent-sessions--state-column-width ()
   "Width of the state column: the widest state, plus a separating space.
 Computed rather than fixed so a state added to `bp/agent-sessions-states' does
-not push the titles of stated rows out of line with unstated ones."
-  (1+ (apply #'max 0 (mapcar #'length bp/agent-sessions-states))))
+not push the titles of stated rows out of line with unstated ones.  Widened
+to the widest column text this render shows when workflow steps outgrow it."
+  (1+ (max bp/agent-sessions--state-column-content-width
+           (apply #'max 0 (mapcar #'length bp/agent-sessions-states)))))
 
 (defun bp/agent-sessions--session-worktree-name (session)
   "Return SESSION's worktree directory name, including older registry entries."
@@ -1143,15 +1150,19 @@ foreground, BASE may carry a row's attention background, and both must show."
                            out)))
     out))
 
-(defun bp/agent-sessions--row-text (prefix state suffix face &optional marks)
+(defun bp/agent-sessions--row-text (prefix state suffix face &optional marks
+                                           steps)
   "Build a session row: PREFIX, STATE in its own column, MARKS, then SUFFIX.
+STEPS, the current steps of the session's open workflows joined by `|', share
+STATE's column after it, in `bp/agent-session-workflow-step'.
 FACE dresses the whole row (it is what spans an attention highlight across it),
 and the state's own face is *merged* on top rather than replacing it — merged,
 because the state faces set a foreground and the row face sets a background, and
 either replacing the row face or letting it win would lose one of the two.
 MARKS (the PR glyph column) keeps its own faces, merged over FACE the same way."
-  (let* ((column (format (format "%%-%ds" (bp/agent-sessions--state-column-width))
-                         (or state "")))
+  (let* ((steps (and steps (not (string-empty-p steps)) steps))
+         (column (format (format "%%-%ds" (bp/agent-sessions--state-column-width))
+                         (bp/agent-sessions--state-column-text state steps)))
          (row (concat (propertize (concat prefix column) 'font-lock-face face)
                       (bp/agent-sessions--layer-faces (or marks "") face)
                       (propertize suffix 'font-lock-face face)))
@@ -1167,7 +1178,29 @@ MARKS (the PR glyph column) keeps its own faces, merged over FACE the same way."
                          (+ (length prefix) (length state))
                          'font-lock-face (list state-face face)
                          row))
+    (when steps
+      (let ((end (+ (length prefix) (length state)
+                    (if state 1 0) (length steps))))
+        (put-text-property (- end (length steps)) end
+                           'font-lock-face
+                           (list 'bp/agent-session-workflow-step face)
+                           row)))
     row))
+
+(defun bp/agent-sessions--state-column-text (state steps)
+  "The state column for STATE and workflow STEPS: `STATE|STEPS', either alone."
+  (string-join (delq nil (list state steps)) "|"))
+
+(defun bp/agent-sessions--session-steps (session)
+  "Current steps of SESSION's open workflows joined by `|', or nil.
+A workflow that has not entered a step yet has nothing to show."
+  (let ((steps (delq nil
+                     (mapcar (lambda (workflow)
+                               (and (eq (plist-get workflow :status) 'open)
+                                    (plist-get workflow :state)))
+                             (bp/agent-workflows--session-workflows
+                              (bp/agent-sessions--session-note-keys session))))))
+    (and steps (string-join steps "|"))))
 
 (defun bp/agent-sessions--insert-session (entry &optional depth suppress-parent-note)
   "Insert a session row for ENTRY.
@@ -1221,10 +1254,12 @@ indentation conveys the relationship."
                      (format "  (%s)" branch)
                    ""))
          face
-         (bp/agent-sessions--pr-marks session)))
+         (bp/agent-sessions--pr-marks session)
+         (bp/agent-sessions--session-steps session)))
       (bp/agent-sessions--insert-note
        (bp/agent-sessions--session-note-keys session)
        (concat base indent "    "))
+      (bp/agent-sessions--insert-workflows session (concat base indent "    "))
       (bp/agent-sessions--insert-links session (concat base indent "    "))
       (bp/agent-sessions--insert-files session (concat base indent "    "))
       (bp/agent-locks--insert-session-locks id session
@@ -4274,6 +4309,89 @@ fetch for any URL that arrived while one was running."
   (dolist (link (bp/agent-sessions--session-links session))
     (bp/agent-sessions--insert-link link indent)))
 
+(defface bp/agent-session-workflow-step '((t :inherit font-lock-constant-face))
+  "Face for a workflow's current step, in the state column and its own line.")
+
+(defface bp/agent-session-workflow '((t :inherit default))
+  "Face for an open workflow's line under its session.")
+
+(defface bp/agent-session-workflow-closed '((t :inherit shadow))
+  "Face for a closed workflow's line, kept until `k' removes it.")
+
+(defcustom bp/agent-sessions-workflow-path-length 6
+  "How many of a workflow's most recent steps its dashboard line shows."
+  :type 'integer)
+
+(defun bp/agent-sessions--workflow-line (workflow indent)
+  "The dashboard line for folded WORKFLOW, indented by INDENT."
+  (let* ((closed (eq (plist-get workflow :status) 'closed))
+         (face (if closed 'bp/agent-session-workflow-closed
+                 'bp/agent-session-workflow))
+         (path (plist-get workflow :path))
+         (shown (last path bp/agent-sessions-workflow-path-length))
+         (comment (plist-get workflow :comment)))
+    (concat
+     (propertize (concat indent (if closed "◇ " "◆ ")
+                         (plist-get workflow :name) "  ")
+                 'font-lock-face face)
+     (cond
+      ((null path) (propertize "not started" 'font-lock-face 'shadow))
+      (t (concat
+          (if (> (length path) (length shown))
+              (propertize "… → " 'font-lock-face face)
+            "")
+          (mapconcat (lambda (step) (propertize step 'font-lock-face face))
+                     (butlast shown) (propertize " → " 'font-lock-face face))
+          (if (cdr shown) (propertize " → " 'font-lock-face face) "")
+          (propertize (car (last shown)) 'font-lock-face
+                      (if closed face
+                        (list 'bold 'bp/agent-session-workflow-step))))))
+     (if closed (propertize "  (closed)" 'font-lock-face face) "")
+     (if comment
+         (propertize (concat "  — " (car (split-string comment "\n")))
+                     'font-lock-face 'bp/agent-session-note)
+       "")
+     "\n")))
+
+(defun bp/agent-sessions--insert-workflows (session indent)
+  "Insert a line for each of SESSION's workflows not removed with `k'."
+  (dolist (workflow (bp/agent-workflows--session-workflows
+                     (bp/agent-sessions--session-note-keys session)))
+    (unless (eq (plist-get workflow :status) 'dismissed)
+      (push (cons (line-beginning-position) 'idle)
+            bp/agent-sessions--row-status)
+      (magit-insert-section (bp/agent-session-workflow
+                             (plist-get workflow :name) t)
+        (magit-insert-heading
+          (bp/agent-sessions--workflow-line workflow indent))))))
+
+(defun bp/agent-workflows--at-point ()
+  "Return (SESSION NAME) for the workflow line at point, or nil."
+  (let ((section (magit-current-section)))
+    (when (and section (eq (oref section type) 'bp/agent-session-workflow))
+      (let* ((row (bp/agent-sessions--enclosing-section 'bp/agent-session-row))
+             (session (and row (bp/agent-sessions--session-for-id
+                                (oref row value)))))
+        (and session (list session (oref section value)))))))
+
+(defun bp/agent-workflows--kill (session name)
+  "Close SESSION's open workflow NAME, or remove it from the dashboard if closed.
+Removing only hides it: its history stays, and a re-share brings it back."
+  (let* ((keys (bp/agent-sessions--session-note-keys session))
+         (workflow (bp/agent-workflows--find keys name))
+         (closing (eq (plist-get workflow :status) 'open))
+         (ident (and (not closing)
+                     (bp/agent-sessions--neighbour-ident
+                      (bp/agent-sessions--enclosing-section
+                       'bp/agent-session-workflow)))))
+    (bp/agent-workflows--append keys name (if closing "close" "dismiss"))
+    (bp/agent-sessions--refresh)
+    (bp/agent-workflows--refresh-buffers keys name)
+    (when ident (bp/agent-sessions--goto-ident ident))
+    (message (if closing "Closed workflow %s; k again removes it."
+               "Removed workflow %s (its history is kept).")
+             name)))
+
 (defun bp/agent-sessions--insert-file (file indent)
   "Insert a row for shared FILE, indented by INDENT.
 INDENT puts the row at the same depth as the session's note — one level in
@@ -4471,6 +4589,15 @@ same path under another session by magit's parent chain."
                                     (bp/agent-sessions--session-worktree-name
                                      (plist-get entry :session))))
                                  entries))))
+        (setq bp/agent-sessions--state-column-content-width
+              (apply #'max 0
+                     (mapcar (lambda (entry)
+                               (let ((session (plist-get entry :session)))
+                                 (string-width
+                                  (bp/agent-sessions--state-column-text
+                                   (bp/agent-sessions--session-state session)
+                                   (bp/agent-sessions--session-steps session)))))
+                             entries)))
         (setq bp/agent-sessions--lock-column-width
               (let ((widest (apply #'max 0
                                    (mapcar (lambda (entry)
@@ -4539,6 +4666,7 @@ same path under another session by magit's parent chain."
      1)
     ('bp/agent-session-row 2)
     ((or 'bp/agent-session-file 'bp/agent-session-link
+         'bp/agent-session-workflow
          'bp/agent-session-lock 'bp/agent-session-lock-wait)
      3)
     (_ parent-depth)))
@@ -4883,6 +5011,11 @@ holding sessions is left alone; `F' deletes it after confirmation."
         (message "Deleted empty folder %s." (plist-get folder :name)))))))
 
 (defun bp/agent-sessions--kill-attachment-or-session ()
+  (if-let ((workflow (bp/agent-workflows--at-point)))
+      (apply #'bp/agent-workflows--kill workflow)
+    (bp/agent-sessions--kill-link-file-or-session)))
+
+(defun bp/agent-sessions--kill-link-file-or-session ()
   (pcase (bp/agent-sessions--link-at-point)
     (`(,session ,url ,link)
      (let ((ident (bp/agent-sessions--neighbour-ident
@@ -5420,7 +5553,8 @@ fresh lookup: only the render path knows the displayed status."
            (let ((section (magit-current-section)))
              (and section
                   (memq (oref section type)
-                        '(bp/agent-session-file bp/agent-session-link))))))))
+                        '(bp/agent-session-file bp/agent-session-link
+                          bp/agent-session-workflow))))))))
 
 (defun bp/agent-sessions--goto-row (direction predicate)
   "Move point to the next/previous row (DIRECTION is `next' or `prev').
