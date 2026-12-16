@@ -3733,6 +3733,252 @@ under the session until the user removes it with `k'."
           (bp/agent-workflows--changed keys name)
           (format "Closed workflow %s" name)))))))
 
+;;;; The workflow buffer (`RET' on a workflow line)
+
+(defvar-local bp/agent-workflow--keys nil
+  "Durable identities of the session whose workflow this buffer shows.")
+
+(defvar-local bp/agent-workflow--name nil
+  "Name of the workflow this buffer shows.")
+
+(defvar-local bp/agent-workflow--cursor nil
+  "Index of the history event shown, or nil to follow the latest one.")
+
+(defcustom bp/agent-workflow-current-color "#ffd166"
+  "Fill colour of the step the workflow is in."
+  :type 'string)
+
+(defcustom bp/agent-workflow-visited-color "#cde6c7"
+  "Fill colour of steps the workflow has been through."
+  :type 'string)
+
+(defcustom bp/agent-workflow-jump-color "#d1495b"
+  "Colour of the dashed edges drawn for steps entered with no edge."
+  :type 'string)
+
+(defvar bp/agent-workflow-mode-map
+  (let ((map (make-sparse-keymap)))
+    (define-key map (kbd "n") #'bp/agent-workflow-next)
+    (define-key map (kbd "p") #'bp/agent-workflow-previous)
+    (define-key map (kbd "<") #'bp/agent-workflow-first)
+    (define-key map (kbd ">") #'bp/agent-workflow-last)
+    map)
+  "Keymap for `bp/agent-workflow-mode'.")
+
+(define-derived-mode bp/agent-workflow-mode special-mode "Workflow"
+  "Show an agent's workflow graph and step through its history.
+\\<bp/agent-workflow-mode-map>\\[bp/agent-workflow-previous] and \\[bp/agent-workflow-next] move through the \
+history one event at a time: each step entered, each replacement of the graph,
+the close.  \\[bp/agent-workflow-first] and \\[bp/agent-workflow-last] jump to \
+its ends; at the latest event the buffer follows new ones as they arrive."
+  (setq-local revert-buffer-function
+              (lambda (&rest _) (bp/agent-workflow--render)))
+  (setq truncate-lines t))
+
+(defun bp/agent-workflows-open (session name)
+  "Show workflow NAME of SESSION in its own buffer, at its latest event."
+  (let* ((keys (bp/agent-sessions--session-note-keys session))
+         (buffer (get-buffer-create
+                  (format "*workflow %s (%s)*" name
+                          (bp/agent-sessions--session-short-label session)))))
+    (with-current-buffer buffer
+      (unless (derived-mode-p 'bp/agent-workflow-mode)
+        (bp/agent-workflow-mode))
+      (setq bp/agent-workflow--keys keys
+            bp/agent-workflow--name name
+            bp/agent-workflow--cursor nil))
+    (pop-to-buffer buffer)
+    (with-current-buffer buffer
+      (bp/agent-workflow--render))))
+
+(defun bp/agent-workflows--refresh-buffers (keys name)
+  "Re-render every open buffer showing workflow NAME under any of KEYS."
+  (dolist (buffer (buffer-list))
+    (with-current-buffer buffer
+      (when (and (derived-mode-p 'bp/agent-workflow-mode)
+                 (equal bp/agent-workflow--name name)
+                 (seq-intersection bp/agent-workflow--keys keys))
+        (bp/agent-workflow--render)))))
+
+(defun bp/agent-workflow--move (index)
+  "Show history event INDEX, clamped to the history; the last one follows."
+  (let* ((count (length (bp/agent-workflows--events-for
+                         bp/agent-workflow--keys bp/agent-workflow--name)))
+         (index (max 0 (min index (1- count)))))
+    (setq bp/agent-workflow--cursor (and (< index (1- count)) index))
+    (bp/agent-workflow--render)))
+
+(defun bp/agent-workflow--index ()
+  "The index of the event shown."
+  (or bp/agent-workflow--cursor
+      (1- (length (bp/agent-workflows--events-for
+                   bp/agent-workflow--keys bp/agent-workflow--name)))))
+
+(defun bp/agent-workflow-next ()
+  "Show the next event in the workflow's history."
+  (interactive)
+  (bp/agent-workflow--move (1+ (bp/agent-workflow--index))))
+
+(defun bp/agent-workflow-previous ()
+  "Show the previous event in the workflow's history."
+  (interactive)
+  (bp/agent-workflow--move (1- (bp/agent-workflow--index))))
+
+(defun bp/agent-workflow-first ()
+  "Show the first event in the workflow's history."
+  (interactive)
+  (bp/agent-workflow--move 0))
+
+(defun bp/agent-workflow-last ()
+  "Show the latest event and follow new ones."
+  (interactive)
+  (bp/agent-workflow--move most-positive-fixnum))
+
+(defun bp/agent-workflows--dot-quote (id)
+  "ID as a quoted DOT identifier."
+  (concat "\"" (string-replace "\"" "\\\"" id) "\""))
+
+(defun bp/agent-workflows--jumps (path graph)
+  "Transitions in PATH with no edge in GRAPH, between two of its nodes."
+  (let ((nodes (plist-get graph :nodes))
+        (edges (plist-get graph :edges))
+        jumps)
+    (cl-loop for (from to) on path while to
+             when (and (member from nodes) (member to nodes)
+                       (not (member (cons from to) edges))
+                       (not (member (cons from to) jumps)))
+             do (push (cons from to) jumps))
+    (nreverse jumps)))
+
+(defun bp/agent-workflows--decorate (content graph current visits jumps)
+  "CONTENT with highlighting spliced in before GRAPH's closing brace.
+CURRENT is filled strongly, every node in VISITS (id to count) lightly, a
+node visited more than once is labelled with its count, and each of JUMPS
+becomes a dashed edge.  Later attribute statements merge into a node's own,
+so the agent's labels and shapes survive."
+  (let ((close (plist-get graph :close))
+        (lines nil))
+    (maphash
+     (lambda (id count)
+       (push (format "  %s [style=filled fillcolor=%S%s%s]\n"
+                     (bp/agent-workflows--dot-quote id)
+                     (if (equal id current) bp/agent-workflow-current-color
+                       bp/agent-workflow-visited-color)
+                     (if (equal id current) " penwidth=2.5" "")
+                     (if (> count 1) (format " xlabel=\"×%d\"" count) ""))
+             lines))
+     visits)
+    (when (and current (not (gethash current visits)))
+      (push (format "  %s [style=filled fillcolor=%S penwidth=2.5]\n"
+                    (bp/agent-workflows--dot-quote current)
+                    bp/agent-workflow-current-color)
+            lines))
+    (dolist (jump jumps)
+      (push (format "  %s %s %s [style=dashed color=%S constraint=false]\n"
+                    (bp/agent-workflows--dot-quote (car jump))
+                    (if (plist-get graph :directed) "->" "--")
+                    (bp/agent-workflows--dot-quote (cdr jump))
+                    bp/agent-workflow-jump-color)
+            lines))
+    (concat (substring content 0 close)
+            "\n  // progress, added by agent-sessions\n"
+            (apply #'concat (nreverse lines))
+            (substring content close))))
+
+(defun bp/agent-workflows--svg (dot)
+  "Render DOT text with Graphviz; return (svg . DATA) or (error . MESSAGE)."
+  (let ((program (executable-find "dot")))
+    (if (not program)
+        (cons 'error "Graphviz is not installed (brew install graphviz); \
+showing the DOT source instead.")
+      (with-temp-buffer
+        (let* ((coding-system-for-write 'utf-8)
+               (coding-system-for-read 'utf-8)
+               (status (call-process-region dot nil program nil
+                                            (list t nil) nil "-Tsvg")))
+          (if (eq status 0)
+              (cons 'svg (buffer-string))
+            (cons 'error (format "dot exited with %s" status))))))))
+
+(defun bp/agent-workflows--describe-event (event index events)
+  "A one-line description of history EVENT at INDEX of EVENTS."
+  (let ((previous (seq-find (lambda (e) (equal (plist-get e :event) "state"))
+                            (reverse (seq-take events index)))))
+    (pcase (plist-get event :event)
+      ("define"
+       (if (seq-some (lambda (e) (equal (plist-get e :event) "define"))
+                     (seq-take events index))
+           "Graph replaced"
+         "Graph shared"))
+      ("state"
+       (concat "Entered " (plist-get event :state)
+               (if previous (format " (from %s)" (plist-get previous :state)) "")))
+      ("close" "Closed")
+      ("dismiss" "Removed from the dashboard")
+      (other other))))
+
+(defun bp/agent-workflow--render ()
+  "Draw the workflow at the event `bp/agent-workflow--cursor' points to."
+  (let* ((inhibit-read-only t)
+         (events (bp/agent-workflows--events-for bp/agent-workflow--keys
+                                                 bp/agent-workflow--name))
+         (index (min (bp/agent-workflow--index) (1- (length events))))
+         (event (and (>= index 0) (nth index events)))
+         (upto (seq-take events (1+ index)))
+         (workflow (bp/agent-workflows--fold bp/agent-workflow--name upto))
+         (content (plist-get workflow :content))
+         (graph (and content (bp/agent-workflows--parse content))))
+    (erase-buffer)
+    (if (null event)
+        (insert (format "No workflow named %s in this session.\n"
+                        bp/agent-workflow--name))
+      (insert (propertize bp/agent-workflow--name 'face 'bold)
+              (if-let ((description (plist-get workflow :description)))
+                  (concat " — " description)
+                "")
+              (if (eq (plist-get workflow :status) 'open) ""
+                (propertize "  (closed)" 'face 'shadow))
+              "\n")
+      (insert (propertize
+               (format "Event %d/%d  %s  "
+                       (1+ index) (length events)
+                       (format-time-string "%Y-%m-%d %H:%M"
+                                           (plist-get event :at)))
+               'face 'shadow)
+              (bp/agent-workflows--describe-event event index events)
+              (if bp/agent-workflow--cursor ""
+                (propertize "  (latest)" 'face 'shadow))
+              "\n")
+      (when-let ((comment (plist-get event :comment)))
+        (insert (propertize (concat "  " comment) 'face
+                            'bp/agent-session-note)
+                "\n"))
+      (insert (propertize "Path: " 'face 'shadow)
+              (or (and (plist-get workflow :path)
+                       (string-join (plist-get workflow :path) " → "))
+                  "not started")
+              "\n\n")
+      (if (stringp graph)
+          (insert (format "The graph does not parse: %s\n\n%s" graph content))
+        (let ((rendered (bp/agent-workflows--svg
+                         (bp/agent-workflows--decorate
+                          content graph (plist-get workflow :state)
+                          (plist-get workflow :visits)
+                          (bp/agent-workflows--jumps
+                           (plist-get workflow :path) graph)))))
+          (if (eq (car rendered) 'svg)
+              (insert-image (create-image (cdr rendered) 'svg t
+                                          :max-width
+                                          (max 200 (- (window-body-width
+                                                       (get-buffer-window) t)
+                                                      20))))
+            (insert (cdr rendered) "\n\n" content))))
+      (insert "\n\n"
+              (propertize "n/p: next/previous event   </>: first/latest   \
+g: redraw   q: quit"
+                          'face 'shadow)))
+    (goto-char (point-min))))
+
 (defun bp/agent-sessions--file-at-point ()
   "Return (SESSION PATH FILE) for the shared-file row at point, or nil.
 Point may be on the row itself or inside a note rendered under it, which
@@ -4818,10 +5064,12 @@ looping behaviour everywhere else in Emacs is left alone."
 (defun bp/agent-sessions-jump ()
   "Act on the thing at point.
 On a session row, pop to its terminal.  Open a shared file or external link
-and clear its highlight.  On a pending mailbox, start an agent on it.  On a worktree or repo heading, open project.el's
+and clear its highlight.  On a workflow line, show its graph.  On a pending mailbox, start an agent on it.  On a worktree or repo heading, open project.el's
 dispatch menu in that directory (see `bp/agent-sessions--switch-project')."
   (interactive)
   (cond
+   ((bp/agent-workflows--at-point)
+    (apply #'bp/agent-workflows-open (bp/agent-workflows--at-point)))
    ((bp/agent-sessions--link-at-point)
     (bp/agent-sessions--open-link-at-point))
    ((bp/agent-sessions--file-at-point)
