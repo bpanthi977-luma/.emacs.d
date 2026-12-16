@@ -705,5 +705,192 @@ the old one does not end the new, and a Pi hook adopts nothing."
         (should (equal "message" (alist-get 'kind edge)))
         (should (equal "read" (alist-get 'status edge)))))))
 
+;;;; Claude and Codex observed through their hooks
+
+(defun bp/agent-graph-operations-test--hook (event &rest fields)
+  "Return a parsed hook payload for EVENT with FIELDS (alternating key, value).
+It has the shape `bp/agent-hook-notify' passes on: a JSON object parsed into
+hash tables, as Claude and Codex send it."
+  (let ((object (make-hash-table :test 'equal)))
+    (puthash "hook_event_name" event object)
+    (while fields
+      (let ((key (pop fields)) (value (pop fields)))
+        (puthash key
+                 (if (consp value)
+                     (let ((nested (make-hash-table :test 'equal)))
+                       (dolist (cell value nested) (puthash (car cell) (cdr cell) nested)))
+                   value)
+                 object)))
+    object))
+
+(defun bp/agent-graph-operations-test--tool (event call-id command &rest fields)
+  "Return a Bash tool hook payload for EVENT, CALL-ID and COMMAND, plus FIELDS."
+  (apply #'bp/agent-graph-operations-test--hook event
+         "tool_name" "Bash" "tool_use_id" call-id
+         "tool_input" `(("command" . ,command))
+         fields))
+
+(defmacro bp/agent-graph-operations-test--with-conversation (type &rest body)
+  "Run BODY with `buffer', terminal \"coordinator\", holding a TYPE conversation.
+The conversation is adopted by its first hook, so `conversation' is bound to
+its graph id; the terminal is registered as live terminals are."
+  (declare (indent 1) (debug t))
+  `(let ((buffer (generate-new-buffer " *graph-conversation*"))
+         (bp/agent-session-id->buffer (make-hash-table :test 'equal)))
+     (unwind-protect
+         (progn
+           (with-current-buffer buffer
+             (setq-local bp/agent-session-id "coordinator"))
+           (puthash "coordinator" buffer bp/agent-session-id->buffer)
+           (bp/agent-graph-worker-hook buffer ,type "SessionStart" "conv-1"
+                                       (bp/agent-graph-operations-test--hook
+                                        "SessionStart" "session_id" "conv-1"))
+           (let ((conversation (plist-get (buffer-local-value
+                                           'bp/agent-graph--worker-identity buffer)
+                                          :child_instance_id)))
+             ,@body))
+       (when (buffer-live-p buffer) (kill-buffer buffer)))))
+
+(defun bp/agent-graph-operations-test--edges (graph kind)
+  "Return GRAPH's edges of KIND."
+  (seq-filter (lambda (edge) (equal (alist-get 'kind edge) kind))
+              (alist-get 'edges graph)))
+
+(ert-deftest bp/agent-graph-hand-started-conversation-parents-its-spawns ()
+  "A Claude or Codex coordinator with no graph id in its environment still
+parents its workers: Emacs knows the conversation it observed in the terminal."
+  (dolist (type '(claude codex))
+    (bp/agent-graph-operations-test--with-real-store
+      (bp/agent-graph-operations-test--with-conversation type
+        (bp/agent-graph-operations-test--with-spawn-fixture
+          (let* ((prepared (nth 1 (funcall spawn "pi" "")))
+                 (graph (bp/agent-graph-operations-test--query))
+                 (child (bp/agent-graph-operations-test--child graph prepared))
+                 (edges (bp/agent-graph-operations-test--edges graph "spawn")))
+            (should (equal (plist-get prepared :parent_instance_id) conversation))
+            (should (equal (alist-get 'parent_instance_id child) conversation))
+            (should (= 1 (length edges)))
+            (should (equal (alist-get 'from (car edges)) conversation))
+            (should-not (bp/agent-graph-operations-test--edges graph "child_inferred"))))))))
+
+(ert-deftest bp/agent-graph-unstarted-or-pi-terminal-gives-no-parent ()
+  "Only a started Claude or Codex conversation stands in for a missing id."
+  (bp/agent-graph-operations-test--with-real-store
+    (let ((buffer (generate-new-buffer " *graph-pi-terminal*"))
+          (bp/agent-session-id->buffer (make-hash-table :test 'equal)))
+      (unwind-protect
+          (progn
+            (with-current-buffer buffer
+              (setq-local bp/agent-session-id "coordinator"))
+            (puthash "coordinator" buffer bp/agent-session-id->buffer)
+            (should-not (bp/agent-graph--terminal-conversation "coordinator"))
+            (bp/agent-graph-worker-hook buffer 'pi "SessionStart" "pi-1")
+            (should-not (bp/agent-graph--terminal-conversation "coordinator"))
+            (should-not (bp/agent-graph--terminal-conversation "elsewhere")))
+        (kill-buffer buffer)))))
+
+(ert-deftest bp/agent-graph-tool-hooks-record-emacs-agent-waits ()
+  "Bash calls to `emacs-agent wait' become supervision edges, in either order,
+and nothing of the command beyond the operation is recorded."
+  (dolist (type '(claude codex))
+    (bp/agent-graph-operations-test--with-real-store
+      (bp/agent-graph-operations-test--with-conversation type
+        (let ((hook (lambda (event id command)
+                      (bp/agent-graph-worker-hook
+                       buffer type event "conv-1"
+                       (bp/agent-graph-operations-test--tool event id command)))))
+          (funcall hook "PreToolUse" "t1" "cd /x && emacs-agent wait --from SECRET-WAIT-ARG")
+          (funcall hook "PostToolUse" "t1" "cd /x && emacs-agent wait --from SECRET-WAIT-ARG")
+          ;; The end handled first: the late start must not reopen the wait.
+          (funcall hook "PostToolUse" "t2" "emacs-agent send-and-wait --to a")
+          (funcall hook "PreToolUse" "t2" "emacs-agent send-and-wait --to a")
+          ;; Not a wait.
+          (funcall hook "PreToolUse" "t3" "echo emacs-agent wait")
+          (funcall hook "PreToolUse" "t4" "emacs-agent send --to a")
+          (should (equal (bp/agent-graph-operations-test--kinds "emacs-control-test-1")
+                         '("agent_started" "wait_started" "wait_ended" "wait_ended")))
+          (let ((edges (bp/agent-graph-operations-test--edges
+                        (bp/agent-graph-operations-test--query) "supervision")))
+            (should (= 2 (length edges)))
+            (dolist (edge edges)
+              (should (equal (alist-get 'from edge) conversation))
+              (should (equal (alist-get 'status edge) "returned"))))
+          (with-temp-buffer
+            (insert-file-contents
+             (expand-file-name "emacs-control-test-1/events.jsonl"
+                               bp/agent-graph-outbox-root))
+            (should-not (string-match-p "SECRET-WAIT-ARG" (buffer-string)))))))))
+
+(ert-deftest bp/agent-graph-claude-subagent-is-a-child-of-its-conversation ()
+  "SubagentStart and SubagentStop bound a Claude subagent; its waits are its own,
+and it takes neither the terminal nor the session from its conversation."
+  (bp/agent-graph-operations-test--with-real-store
+    (bp/agent-graph-operations-test--with-conversation 'claude
+      (let ((sub (lambda (event &rest fields)
+                   (bp/agent-graph-worker-hook
+                    buffer 'claude event "conv-1"
+                    (apply #'bp/agent-graph-operations-test--hook event
+                           "session_id" "conv-1" "agent_id" "a1"
+                           "agent_type" "general-purpose" fields)))))
+        (funcall sub "SubagentStart")
+        (bp/agent-graph-worker-hook
+         buffer 'claude "PreToolUse" "conv-1"
+         (bp/agent-graph-operations-test--tool
+          "PreToolUse" "t1" "emacs-agent wait" "agent_id" "a1"))
+        (funcall sub "SubagentStop")
+        ;; A straggler from the finished subagent is not the conversation's.
+        (bp/agent-graph-worker-hook
+         buffer 'claude "PostToolUse" "conv-1"
+         (bp/agent-graph-operations-test--tool
+          "PostToolUse" "t1" "emacs-agent wait" "agent_id" "a1"))
+        (let* ((graph (bp/agent-graph-operations-test--query))
+               (nodes (alist-get 'nodes graph))
+               (child-id (seq-some (lambda (cell)
+                                     (and (equal (alist-get 'role (cdr cell)) "subagent")
+                                          (symbol-name (car cell))))
+                                   nodes))
+               (child (alist-get (intern child-id) nodes))
+               (spawns (bp/agent-graph-operations-test--edges graph "spawn"))
+               (waits (bp/agent-graph-operations-test--edges graph "supervision")))
+          (should (= 2 (length nodes)))
+          (should (equal (alist-get 'parent_instance_id child) conversation))
+          (should (equal (alist-get 'label child) "general-purpose subagent"))
+          (should (equal (alist-get 'status child) "stopped"))
+          (should (equal (alist-get 'exit_reason child) "subagent_stop"))
+          (should-not (alist-get 'terminal_id child))
+          (should-not (alist-get 'session_id child))
+          (should (equal (alist-get 'terminal_id (alist-get (intern conversation) nodes))
+                         "coordinator"))
+          (should (equal (mapcar (lambda (e) (alist-get 'from e)) spawns)
+                         (list conversation)))
+          (should (equal (mapcar (lambda (e) (alist-get 'from e)) waits)
+                         (list child-id)))
+          (should (equal (alist-get 'status (car waits)) "waiting")))))))
+
+(ert-deftest bp/agent-graph-codex-subagent-appears-at-its-first-tool-call ()
+  "Codex reports no subagent start or stop: the subagent appears at its first
+tool hook, and ends as unknown when its terminal closes."
+  (bp/agent-graph-operations-test--with-real-store
+    (bp/agent-graph-operations-test--with-conversation 'codex
+      (dolist (event '("PreToolUse" "PostToolUse"))
+        (bp/agent-graph-worker-hook
+         buffer 'codex event "conv-1"
+         (bp/agent-graph-operations-test--tool
+          event "exec-1" "echo sub" "agent_id" "b1" "agent_type" "default")))
+      (should (equal (bp/agent-graph-operations-test--kinds "emacs-control-test-1")
+                     '("agent_started" "spawn_requested" "spawn_role" "agent_started")))
+      (with-current-buffer buffer
+        (setq-local bp/agent-graph--worker-process nil))
+      (bp/agent-graph--terminal-closed buffer)
+      (let* ((nodes (alist-get 'nodes (bp/agent-graph-operations-test--query)))
+             (child (seq-some (lambda (cell)
+                                (and (equal (alist-get 'role (cdr cell)) "subagent")
+                                     (cdr cell)))
+                              nodes)))
+        (should (equal (alist-get 'runtime_type child) "codex"))
+        (should (equal (alist-get 'parent_instance_id child) conversation))
+        (should (equal (alist-get 'status child) "unknown"))
+        (should (equal (alist-get 'exit_reason child) "terminal_closed"))))))
+
 (provide 'agent-graph-operations-test)
 ;;; agent-graph-operations-test.el ends here
