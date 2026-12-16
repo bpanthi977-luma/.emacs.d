@@ -203,6 +203,7 @@
                (lambda (process)
                  (setq await-process process)
                  transport))
+              ((symbol-function 'bp/agent-graph--stale-p) #'ignore)
               ((symbol-function 'browse-url)
                (lambda (url-string &rest _ignored)
                  (setq browsed url-string))))
@@ -219,6 +220,62 @@
             "http://127.0.0.1:31111/graph?token=fixture-token")
       (should (equal (bp/agent-graph-view)
                      "http://127.0.0.1:31111/graph?token=fixture-token")))))
+
+(ert-deftest bp/agent-graph-view-restarts-only-an-outdated-owned-collector ()
+  (let ((transport '((url . "http://127.0.0.1:31111/hook/graph/event")
+                     (token . "fixture-token")
+                     (view_url . "http://127.0.0.1:31111/graph")))
+        (health '((ok . t) (code_current . t)))
+        operations owned)
+    (cl-letf (((symbol-function 'bp/agent-graph-start)
+               (lambda ()
+                 (push 'start operations)
+                 (let ((process (make-pipe-process :name "agent-graph-fixture"
+                                                   :noquery t)))
+                   (process-put process 'bp/agent-graph-owned owned)
+                   process)))
+              ((symbol-function 'bp/agent-graph--await-transport)
+               (lambda (_process) transport))
+              ((symbol-function 'bp/agent-graph--request)
+               (lambda (path _transport)
+                 (should (equal path "/graph/health"))
+                 (push 'health operations)
+                 (prog1 health
+                   ;; A restarted collector loads the code now on disk.
+                   (when (memq 'stop operations)
+                     (setq health '((ok . t) (code_current . t)))))))
+              ((symbol-function 'bp/agent-graph-stop)
+               (lambda () (push 'stop operations) t))
+              ((symbol-function 'browse-url) #'ignore))
+      (unwind-protect
+          (progn
+            ;; Current code: open the view as is.
+            (bp/agent-graph-view)
+            (should (equal (nreverse operations) '(start health)))
+            ;; Outdated and owned by this Emacs: stop, start again.
+            (setq operations nil owned t
+                  health '((ok . t) (code_current . :json-false)))
+            (bp/agent-graph-view)
+            (should (equal (nreverse operations) '(start health stop start)))
+            ;; A collector from before the report counts as outdated.
+            (setq operations nil health '((ok . t)))
+            (bp/agent-graph-view)
+            (should (equal (nreverse operations) '(start health stop start)))
+            ;; Outdated but started elsewhere: reuse it, never stop it.
+            (setq operations nil owned nil
+                  health '((ok . t) (code_current . :json-false)))
+            (bp/agent-graph-view)
+            (should (equal (nreverse operations) '(start health)))
+            ;; Unreadable health is no reason to restart.
+            (setq operations nil owned t)
+            (cl-letf (((symbol-function 'bp/agent-graph--request)
+                       (lambda (&rest _) (push 'health operations)
+                         (error "Agent graph GET timed out"))))
+              (bp/agent-graph-view))
+            (should (equal (nreverse operations) '(start health))))
+        (dolist (process (process-list))
+          (when (string-prefix-p "agent-graph-fixture" (process-name process))
+            (delete-process process)))))))
 
 (ert-deftest bp/agent-graph-install-is-explicit-install-then-start ()
   (let (operations)
@@ -279,6 +336,10 @@
                 (should (string-match-p
                          "\\`http://127\\.0\\.0\\.1:[1-9][0-9]*/graph\\?token=[0-9a-f]\\{64\\}\\'"
                          (alist-get 'view_url transport)))
+                (should (eq (alist-get 'code_current
+                                       (bp/agent-graph--request "/graph/health" transport))
+                            t))
+                (should-not (bp/agent-graph--stale-p transport))
                 (should (string-match-p "Agent graph" text))
                 (should (string-match-p "Emacs isolated integration" text))
                 (should (string-match-p instance-id text))))

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { GraphServer } from "./agent-graph-server.mjs";
+import { GraphServer, codeVersion } from "./agent-graph-server.mjs";
 
 const TEST_TOKEN = "agent-graph-server-integration-test-token";
 
@@ -187,6 +187,8 @@ test("health is public while graph APIs require authentication and supported met
     schema_version: 1,
     file: harness.paths.file,
     outbox_root: harness.paths.outboxRoot,
+    code: codeVersion(),
+    code_current: true,
   });
 
   const unauthenticatedRead = await request(harness, "/graph/current", { auth: false });
