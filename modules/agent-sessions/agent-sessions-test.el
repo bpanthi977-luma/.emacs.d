@@ -1411,6 +1411,46 @@ and stranger-sid."
         (should (eq 'bp/agent-session-closed-group (oref group type)))
         (should (oref group hidden))))))
 
+(defun bp/agent-orchestration-test--render-closed (parent-id)
+  "Render PARENT-ID's closed-agents section into the current buffer."
+  (let ((inhibit-read-only t))
+    (erase-buffer)
+    (magit-insert-section (bp/agent-sessions-root)
+      (bp/agent-orchestration--insert-closed
+       (list :id parent-id :session (gethash parent-id bp/agent-sessions))
+       0 (bp/agent-orchestration--live-agent-sids)))))
+
+(ert-deftest bp/agent-orchestration-k-removes-closed-agents ()
+  (bp/agent-orchestration-test--with-worker
+    ;; A second worker of the same parent, so the heading has two.
+    (with-current-buffer stranger
+      (setq-local bp/agent-orchestration-coordinator "1-1")
+      (setq-local bp/agent-session--branched-from '("parent-sid" . "Parent task")))
+    (bp/agent-sessions--log-update stranger "pi" "stranger-sid")
+    (bp/agent-orchestration-close "1-1" "1-2")
+    (bp/agent-orchestration-close "1-1" "1-3")
+    (cl-letf (((symbol-function 'bp/agent-sessions--refresh) #'ignore)
+              ((symbol-function 'bp/agent-sessions--goto-ident) #'ignore))
+      (with-temp-buffer
+        (magit-section-mode)
+        (bp/agent-orchestration-test--render-closed "1-1")
+        (should (string-match-p "closed agents (2)" (buffer-string)))
+        ;; `k' on one closed worker removes just that line.
+        (magit-section-show (car (oref magit-root-section children)))
+        (goto-char (point-min))
+        (search-forward "Worker task")
+        (should (bp/agent-orchestration--kill-closed-at-point))
+        (bp/agent-orchestration-test--render-closed "1-1")
+        (should (string-match-p "closed agents (1)" (buffer-string)))
+        ;; `k' on the heading removes the rest.
+        (goto-char (point-min))
+        (search-forward "closed agents")
+        (should (bp/agent-orchestration--kill-closed-at-point))
+        (bp/agent-orchestration-test--render-closed "1-1")
+        (should (equal "" (buffer-string)))))
+    ;; The log keeps them, so `R' can still offer them.
+    (should (= 2 (length (bp/agent-sessions--log-rows "close_reason = 'closed'"))))))
+
 (ert-deftest bp/agent-orchestration-resume-closed-restores-the-worker ()
   (bp/agent-orchestration-test--with-worker
     (bp/agent-orchestration-close "1-1" "1-2")
