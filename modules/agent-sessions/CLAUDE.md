@@ -976,8 +976,11 @@ every render.
 **The graph buffer splices highlighting into the agent's own DOT.** Attribute
 statements appended before the closing brace merge into earlier ones, so the
 agent's labels and shapes survive while the current step is filled strongly,
-visited ones lightly, repeat visits get an `×N` xlabel, and jumps a dashed
-edge. `n`/`p` walk the event history (steps, graph replacements, the close);
+visited ones lightly, repeat visits get an `×N` xlabel, jumps a dashed
+edge, and the latest transition is drawn in the current step's colour. Edges
+merge the same way only in a strict graph; otherwise re-declaring the latest
+edge draws a second one beside the agent's. So the buffer renders the graph
+as `strict`, which costs only parallel edges between the same two steps. `n`/`p` walk the event history (steps, graph replacements, the close);
 at the latest event the buffer follows new events as they arrive, and anywhere
 else it stays put. Without `dot` on `exec-path` it says so and shows the
 source.
