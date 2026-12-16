@@ -11,6 +11,7 @@
 (require 'json)
 (require 'server)
 (require 'diff)
+(require 'color)
 ;; Not autoloaded: `with-sqlite-transaction' is a macro in sqlite.el, so
 ;; without this the persistent store's writes fail at *call* time, long after
 ;; the file has loaded cleanly.
@@ -3753,17 +3754,46 @@ under the session until the user removes it with `k'."
 (defvar-local bp/agent-workflow--cursor nil
   "Index of the history event shown, or nil to follow the latest one.")
 
-(defcustom bp/agent-workflow-current-color "#ffd166"
-  "Fill colour of the step the workflow is in."
+(defcustom bp/agent-workflow-font "Helvetica"
+  "Font Graphviz draws workflow graphs in, unless the graph names its own."
   :type 'string)
 
-(defcustom bp/agent-workflow-visited-color "#cde6c7"
-  "Fill colour of steps the workflow has been through."
-  :type 'string)
+(defcustom bp/agent-workflow-visited-tint 0.3
+  "How much of the `success' colour is mixed into the background for a
+visited step's fill: 0 is the background itself, 1 the full colour."
+  :type 'number)
 
-(defcustom bp/agent-workflow-jump-color "#d1495b"
-  "Colour of the dashed edges drawn for steps entered with no edge."
-  :type 'string)
+(defun bp/agent-workflows--face-color (face attribute fallback)
+  "FACE's ATTRIBUTE (`:foreground' or `:background') as #RRGGBB, else FALLBACK."
+  (let* ((name (face-attribute face attribute nil t))
+         (rgb (and (stringp name) (color-name-to-rgb name))))
+    (if rgb (apply #'color-rgb-to-hex (append rgb '(2))) fallback)))
+
+(defun bp/agent-workflows--mix (from to amount)
+  "The colour AMOUNT of the way from FROM to TO, both #RRGGBB."
+  (apply #'color-rgb-to-hex
+         (append (cl-mapcar (lambda (a b) (+ a (* amount (- b a))))
+                            (color-name-to-rgb from) (color-name-to-rgb to))
+                 '(2))))
+
+(defun bp/agent-workflows--colors ()
+  "Graph colours taken from the current theme's faces, as a plist.
+Read at every render, so the graph follows a theme switch on its next redraw.
+:bg and :fg are the page and the ink; the current step is filled with the
+colour the state column shows steps in, with black or white text, whichever
+reads on it; visited steps get a tint of `success'; jumps are `error'."
+  (let* ((bg (bp/agent-workflows--face-color 'default :background "#ffffff"))
+         (fg (bp/agent-workflows--face-color 'default :foreground "#000000"))
+         (current (bp/agent-workflows--face-color
+                   'bp/agent-session-workflow-step :foreground fg)))
+    (list :bg bg :fg fg
+          :current current
+          :current-text (if (color-dark-p (color-name-to-rgb current))
+                            "#ffffff" "#000000")
+          :visited (bp/agent-workflows--mix
+                    bg (bp/agent-workflows--face-color 'success :foreground fg)
+                    bp/agent-workflow-visited-tint)
+          :jump (bp/agent-workflows--face-color 'error :foreground fg))))
 
 (defvar bp/agent-workflow-mode-map
   (let ((map (make-sparse-keymap)))
@@ -3859,43 +3889,48 @@ its ends; at the latest event the buffer follows new ones as they arrive."
              do (push (cons from to) jumps))
     (nreverse jumps)))
 
-(defun bp/agent-workflows--decorate (content graph current visits jumps)
+(defun bp/agent-workflows--decorate (content graph current visits jumps
+                                             colors)
   "CONTENT with highlighting spliced in before GRAPH's closing brace.
 CURRENT is filled strongly, every node in VISITS (id to count) lightly, a
 node visited more than once is labelled with its count, and each of JUMPS
-becomes a dashed edge.  Later attribute statements merge into a node's own,
-so the agent's labels and shapes survive."
+becomes a dashed edge, all in COLORS from `bp/agent-workflows--colors'.
+Later attribute statements merge into a node's own, so the agent's labels
+and shapes survive."
   (let ((close (plist-get graph :close))
         (lines nil))
-    (maphash
-     (lambda (id count)
-       (push (format "  %s [style=filled fillcolor=%S%s%s]\n"
-                     (bp/agent-workflows--dot-quote id)
-                     (if (equal id current) bp/agent-workflow-current-color
-                       bp/agent-workflow-visited-color)
-                     (if (equal id current) " penwidth=2.5" "")
-                     (if (> count 1) (format " xlabel=\"×%d\"" count) ""))
-             lines))
-     visits)
-    (when (and current (not (gethash current visits)))
-      (push (format "  %s [style=filled fillcolor=%S penwidth=2.5]\n"
-                    (bp/agent-workflows--dot-quote current)
-                    bp/agent-workflow-current-color)
-            lines))
+    (cl-flet ((node (id count)
+                (format "  %s [style=filled fillcolor=%S fontcolor=%S%s%s]\n"
+                        (bp/agent-workflows--dot-quote id)
+                        (plist-get colors (if (equal id current) :current
+                                            :visited))
+                        (plist-get colors (if (equal id current) :current-text
+                                            :fg))
+                        (if (equal id current)
+                            (format " color=%S penwidth=2.5"
+                                    (plist-get colors :current))
+                          "")
+                        (if (> count 1) (format " xlabel=\"×%d\"" count) ""))))
+      (maphash (lambda (id count) (push (node id count) lines)) visits)
+      (when (and current (not (gethash current visits)))
+        (push (node current 1) lines)))
     (dolist (jump jumps)
       (push (format "  %s %s %s [style=dashed color=%S constraint=false]\n"
                     (bp/agent-workflows--dot-quote (car jump))
                     (if (plist-get graph :directed) "->" "--")
                     (bp/agent-workflows--dot-quote (cdr jump))
-                    bp/agent-workflow-jump-color)
+                    (plist-get colors :jump))
             lines))
     (concat (substring content 0 close)
             "\n  // progress, added by agent-sessions\n"
             (apply #'concat (nreverse lines))
             (substring content close))))
 
-(defun bp/agent-workflows--svg (dot)
-  "Render DOT text with Graphviz; return (svg . DATA) or (error . MESSAGE)."
+(defun bp/agent-workflows--svg (dot colors)
+  "Render DOT text with Graphviz; return (svg . DATA) or (error . MESSAGE).
+The page, ink and font default to COLORS and `bp/agent-workflow-font' through
+Graphviz's command-line defaults, which any attribute the graph sets itself
+overrides."
   (let ((program (executable-find "dot")))
     (if (not program)
         (cons 'error "Graphviz is not installed (brew install graphviz); \
@@ -3903,8 +3938,19 @@ showing the DOT source instead.")
       (with-temp-buffer
         (let* ((coding-system-for-write 'utf-8)
                (coding-system-for-read 'utf-8)
-               (status (call-process-region dot nil program nil
-                                            (list t nil) nil "-Tsvg")))
+               (bg (plist-get colors :bg))
+               (fg (plist-get colors :fg))
+               (font bp/agent-workflow-font)
+               (status (apply #'call-process-region dot nil program nil
+                              (list t nil) nil "-Tsvg"
+                              (mapcar (lambda (setting)
+                                        (apply #'format "-%s%s=%s" setting))
+                                      `(("G" "bgcolor" ,bg) ("G" "fontcolor" ,fg)
+                                        ("G" "fontname" ,font)
+                                        ("N" "color" ,fg) ("N" "fontcolor" ,fg)
+                                        ("N" "fontname" ,font)
+                                        ("E" "color" ,fg) ("E" "fontcolor" ,fg)
+                                        ("E" "fontname" ,font))))))
           (if (eq status 0)
               (cons 'svg (buffer-string))
             (cons 'error (format "dot exited with %s" status))))))))
@@ -3969,12 +4015,15 @@ showing the DOT source instead.")
               "\n\n")
       (if (stringp graph)
           (insert (format "The graph does not parse: %s\n\n%s" graph content))
-        (let ((rendered (bp/agent-workflows--svg
-                         (bp/agent-workflows--decorate
-                          content graph (plist-get workflow :state)
-                          (plist-get workflow :visits)
-                          (bp/agent-workflows--jumps
-                           (plist-get workflow :path) graph)))))
+        (let* ((colors (bp/agent-workflows--colors))
+               (rendered (bp/agent-workflows--svg
+                          (bp/agent-workflows--decorate
+                           content graph (plist-get workflow :state)
+                           (plist-get workflow :visits)
+                           (bp/agent-workflows--jumps
+                            (plist-get workflow :path) graph)
+                           colors)
+                          colors)))
           (if (eq (car rendered) 'svg)
               (insert-image (create-image (cdr rendered) 'svg t
                                           :max-width
