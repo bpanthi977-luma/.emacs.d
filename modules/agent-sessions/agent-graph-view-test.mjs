@@ -438,7 +438,8 @@ test("real Chrome renders and replays the three-agent SVG graph safely", { timeo
   assert.ok(snapshot.structure.canvasHeight > snapshot.structure.activityHeight * 5);
   assert.equal(snapshot.linksHaveMarkers, true, "Every relationship must expose its directed link-line and marker");
   assert.doesNotMatch(snapshot.warning, /could not refresh|error/i);
-  assert.deepEqual(snapshot.scrubber, { disabled: false, max: String(journal.events.length - 1) });
+  // The scrubber spans the journal in wall-clock time, newest event last.
+  assert.deepEqual(snapshot.scrubber, { disabled: false, max: String(Date.parse(journal.at(6))) });
 
   const expectedEdges = Object.fromEntries(graph.edges.map((edge) => [edge.id, edge]));
   assert.equal(Object.keys(expectedEdges).length, 4);
@@ -468,11 +469,11 @@ test("real Chrome renders and replays the three-agent SVG graph safely", { timeo
   );
   const historical = await devtools.evaluate(`({
     agent: document.querySelector('#graph-canvas svg .agent-node')?.dataset.agent,
-    timestamp: document.getElementById('timestamp').textContent,
+    at: document.getElementById('timestamp').dataset.at,
     warning: document.getElementById('warning').textContent,
   })`);
   assert.equal(historical.agent, "parent-browser");
-  assert.ok(historical.timestamp.includes(journal.at(0)));
+  assert.equal(historical.at, journal.at(0));
   assert.doesNotMatch(historical.warning, /could not refresh|error/i);
 
   await devtools.evaluate(`document.getElementById('live').click()`);
@@ -518,4 +519,105 @@ test("real Chrome renders and replays the three-agent SVG graph safely", { timeo
   assert.ok(dumped.includes("graph-link"));
   assert.ok(dumped.includes("&lt;script&gt;alert(1)&lt;/script&gt;"));
   assert.ok(!dumped.includes("<script>alert(1)</script>"));
+});
+
+/** A running coordinator with five finished workers and one running one. */
+function familyFixture() {
+  const epoch = Date.now() - 60_000;
+  const at = (second) => new Date(epoch + second * 1000).toISOString();
+  const events = [
+    graphEvent("boss", 1, "agent_started", at(0), { runtime_type: "pi", role: "coordinator", label: "Boss" }),
+    graphEvent("boss", 2, "turn_started", at(1)),
+  ];
+  for (let i = 1; i <= 6; i++) {
+    const id = `worker-${i}`;
+    events.push(graphEvent("boss", 2 + i, "spawn_requested", at(2 * i), {
+      child_instance_id: id, spawn_id: `spawn-${i}`, label: `Worker ${i}`, runtime_type: "pi",
+    }));
+    events.push(graphEvent(id, 1, "agent_started", at(2 * i + 1), {
+      parent_instance_id: "boss", spawn_id: `spawn-${i}`, runtime_type: "pi", role: "worker", label: `Worker ${i}`,
+    }));
+    events.push(graphEvent(id, 2, "turn_started", at(2 * i + 1)));
+  }
+  for (let i = 1; i <= 5; i++) events.push(graphEvent(`worker-${i}`, 3, "invocation_ended", at(20 + i), { reason: "quit" }));
+  return { events, at };
+}
+
+test("real Chrome folds finished siblings into a group and plays the journal back", { timeout: 90_000 }, async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "agent-graph-view-test-"));
+  const server = new GraphServer({
+    file: path.join(root, "graph.db"), outboxRoot: path.join(root, "outbox"),
+    transport: path.join(root, "private", "transport.json"), host: "127.0.0.1", port: 0, token: TOKEN,
+  });
+  let interactive;
+  t.after(async () => {
+    interactive?.devtools.close();
+    await stopOwnedChrome(interactive?.chrome.child);
+    await server.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  await server.start();
+  const journal = familyFixture();
+  assert.equal(server.store.ingest(journal.events).accepted, journal.events.length);
+  const graph = server.store.query({ reconcile: false });
+  assert.equal(graph.nodes.boss.status, "running");
+  assert.equal(graph.nodes["worker-6"].status, "running");
+  assert.equal(graph.nodes["worker-1"].status, "stopped");
+
+  interactive = await startInteractiveChrome(path.join(root, "chrome"), `${server.url()}/graph?token=${encodeURIComponent(TOKEN)}`);
+  const { devtools } = interactive;
+  const exceptions = [];
+  devtools.on("Runtime.exceptionThrown", ({ exceptionDetails }) => exceptions.push(exceptionDetails));
+  await devtools.send("Runtime.enable");
+  const drawn = `(() => ({
+    agents: [...document.querySelectorAll('#graph-svg .agent-node[data-agent]')].map(n => n.dataset.agent).sort(),
+    groups: [...document.querySelectorAll('#graph-svg .agent-group')].map(g => ({key: g.dataset.group, text: g.textContent})),
+    links: [...document.querySelectorAll('#graph-svg .graph-link')].map(l => l.textContent),
+  }))()`;
+
+  // The default view is active agents and their ancestors only.
+  await devtools.waitFor(`document.querySelectorAll('#graph-svg .agent-node').length === 2`, "the running family");
+  assert.deepEqual((await devtools.evaluate(drawn)).agents, ["boss", "worker-6"]);
+
+  // All agents: the finished workers become one group with a merged edge.
+  await devtools.evaluate(`(() => {const f = document.getElementById('view-filter'); f.value = 'all'; f.dispatchEvent(new Event('change'));})()`);
+  await devtools.waitFor(`document.querySelectorAll('#graph-svg .agent-group').length === 1`, "a group of finished workers");
+  const folded = await devtools.evaluate(drawn);
+  assert.deepEqual(folded.agents, ["boss", "worker-6"]);
+  assert.equal(folded.groups[0].key, "boss");
+  assert.match(folded.groups[0].text, /^5\b|\b5\b/);
+  assert.ok(folded.links.some(text => /spawn ×5/.test(text)), JSON.stringify(folded.links));
+
+  // Activating the group opens its members; Collapse groups folds them again.
+  await devtools.evaluate(`document.querySelector('#graph-svg .agent-group').dispatchEvent(new KeyboardEvent('keydown', {key: 'Enter', bubbles: true}))`);
+  await devtools.waitFor(`document.querySelectorAll('#graph-svg .agent-node[data-agent]').length === 7`, "the opened group");
+  assert.equal((await devtools.evaluate(drawn)).groups.length, 0);
+  assert.match(await devtools.evaluate(`document.getElementById('detail-heading').textContent`), /Group: 5 children of Boss/);
+  await devtools.evaluate(`document.getElementById('collapse-all').click()`);
+  await devtools.waitFor(`document.querySelectorAll('#graph-svg .agent-group').length === 1`, "the group folded back");
+
+  // Stepping back from the live graph lands on the newest event, then the one before it.
+  await devtools.evaluate(`document.getElementById('step-back').click()`);
+  await devtools.waitFor(`document.getElementById('timestamp').dataset.at === ${JSON.stringify(journal.at(25))}`, "the newest event");
+  await devtools.evaluate(`document.getElementById('step-back').click()`);
+  await devtools.waitFor(`document.getElementById('timestamp').dataset.at === ${JSON.stringify(journal.at(24))}`, "the event before it");
+  await devtools.waitFor(`document.querySelectorAll('#graph-svg .agent-node[data-agent]').length === 3`, "worker-5 still running then");
+
+  // Jumping to a moment replays the graph there.
+  await devtools.evaluate(`(() => {const j = document.getElementById('jump');
+    const d = new Date(${JSON.stringify(journal.at(7))}), p = n => String(n).padStart(2, '0');
+    j.value = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+    j.dispatchEvent(new Event('change'));})()`);
+  await devtools.waitFor(`/HISTORICAL/.test(document.getElementById('mode').textContent) && document.querySelectorAll('#graph-svg .agent-node[data-agent]').length === 3`,
+    "boss and the first three workers at the jumped-to second");
+
+  // Play one event at a time from there to the end of the journal.
+  await devtools.evaluate(`(() => {document.getElementById('play-speed').value = '250'; document.getElementById('play').click();})()`);
+  await devtools.waitFor(`document.getElementById('play').getAttribute('aria-pressed') === 'true'`, "playback started");
+  await devtools.waitFor(`document.getElementById('play').getAttribute('aria-pressed') === 'false' && document.getElementById('timestamp').dataset.at === ${JSON.stringify(journal.at(25))}`,
+    "playback reaching the newest event");
+
+  await devtools.evaluate(`document.getElementById('live').click()`);
+  await devtools.waitFor(`/LIVE/.test(document.getElementById('mode').textContent)`, "back to the live graph");
+  assert.deepEqual(exceptions, [], "The browser reported a JavaScript exception");
 });

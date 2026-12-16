@@ -282,6 +282,52 @@ test("current and historical graph queries are projections of the same HTTP-inge
   assert.match(invalid.body.error, /Invalid at/);
 });
 
+test("the page's view, agent detail and timeline are drawn from the same journal", async (t) => {
+  const harness = await runningServer(t);
+  const { at } = await ingestFixture(harness);
+  const full = (await request(harness, "/graph/current")).body;
+
+  // The view drops what the page never draws: the journal beyond its last
+  // rows, child edges that repeat spawns, and per-agent detail.
+  const view = await request(harness, "/graph/view");
+  assert.equal(view.status, 200);
+  assert.deepEqual(view.body.counts, full.counts);
+  assert.deepEqual(Object.keys(view.body.nodes).sort(), Object.keys(full.nodes).sort());
+  assert.deepEqual(view.body.nodes["child-1"], {
+    id: "child-1", parent_instance_id: "parent", runtime_type: full.nodes["child-1"].runtime_type,
+    label: full.nodes["child-1"].label, role: full.nodes["child-1"].role, status: full.nodes["child-1"].status,
+    first_seen_at: full.nodes["child-1"].first_seen_at, last_event_at: full.nodes["child-1"].last_event_at,
+  });
+  assert.deepEqual(view.body.edges.map((edge) => edge.kind),
+    full.edges.filter((edge) => edge.kind !== "child").map((edge) => edge.kind));
+  assert.deepEqual(view.body.events.map((event) => event.id), full.events.map((event) => event.id));
+  assert.equal(view.body.events[0].payload, undefined);
+  assert.equal(view.body.spawns, undefined);
+
+  const past = await request(harness, `/graph/view?at=${encodeURIComponent(at(1))}`);
+  assert.equal(past.body.range.is_historical, true);
+  assert.deepEqual(Object.keys(past.body.nodes), ["parent"]);
+
+  const detail = await request(harness, "/graph/node?id=child-1");
+  assert.equal(detail.status, 200);
+  assert.deepEqual(detail.body.node, full.nodes["child-1"]);
+  assert.ok(detail.body.edges.length > 0);
+  assert.ok(detail.body.edges.every((edge) => edge.kind !== "child" && (edge.from === "child-1" || edge.to === "child-1")));
+  const before = await request(harness, `/graph/node?id=child-1&at=${encodeURIComponent(at(1))}`);
+  assert.equal(before.status, 404, "an agent that had not started yet has no detail");
+
+  const timeline = await request(harness, "/graph/timeline?bins=4");
+  assert.equal(timeline.status, 200);
+  assert.equal(timeline.body.total, full.counts.events);
+  assert.equal(timeline.body.earliest, full.range.earliest);
+  assert.equal(timeline.body.latest, full.range.latest);
+  assert.equal(timeline.body.bins.length, 4);
+  assert.equal(timeline.body.bins.reduce((a, b) => a + b, 0), full.counts.events);
+  const window = await request(harness, `/graph/timeline?bins=2&start=${encodeURIComponent(at(0))}&end=${encodeURIComponent(at(1))}`);
+  assert.equal(window.body.bins.reduce((a, b) => a + b, 0), 2);
+  assert.equal((await request(harness, "/graph/timeline?start=not-a-time")).status, 400);
+});
+
 test("event journal queries support time windows and filters and reject invalid times", async (t) => {
   const harness = await runningServer(t);
   const { at } = await ingestFixture(harness);
