@@ -481,6 +481,13 @@ revival path's worker environment plus `--mark-worker`), so the worker
 reports to the parent as before. A coordinator that is not running shows no
 section; its closed workers are still in `R`.
 
+`k` on a closed worker removes its line, and on the heading removes them all.
+Like `k` on a shared file, it removes the dashboard line and keeps the record:
+the log row stays, so `R` still offers the session, and the removal is a
+`closed_dismissed` row keyed by log row id. Keying by log row rather than by
+session means a worker resumed and closed again appears again, because that
+close is a new row.
+
 **Spawning restores the window configuration.** `+` showing its new terminal is
 right because the user asked for it; three background spawns rearranging the
 layout the user is reading is not. Same `save-window-excursion` the restore path
