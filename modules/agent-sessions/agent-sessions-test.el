@@ -26,7 +26,8 @@
           (bp/agent-sessions--db nil)
           (bp/agent-sessions--shared-files nil)
           (bp/agent-sessions--shared-paths nil)
-          (bp/agent-sessions--shared-links nil))
+          (bp/agent-sessions--shared-links nil)
+          (bp/agent-workflows--events nil))
      (unwind-protect
          (progn ,@body)
        (when (sqlitep bp/agent-sessions--db)
