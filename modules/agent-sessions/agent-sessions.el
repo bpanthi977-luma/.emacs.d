@@ -3460,6 +3460,13 @@ visit counts run over its whole history, so a reopened workflow keeps them."
 
 ;;;; DOT
 
+(defun bp/agent-workflows--line-blank-before-p (text pos)
+  "Non-nil when only spaces and tabs precede POS on its line of TEXT."
+  (let ((i (1- pos)))
+    (while (and (>= i 0) (memq (aref text i) '(?\s ?\t)))
+      (setq i (1- i)))
+    (or (< i 0) (eq (aref text i) ?\n))))
+
 (defun bp/agent-workflows--dot-tokens (text)
   "Split DOT TEXT into tokens, each (TYPE VALUE START END).
 TYPE is `id' for a bare identifier or numeral, `string' for a quoted or HTML
@@ -3471,7 +3478,9 @@ string (VALUE unquoted), or `punct' for one of { } [ ] ; , = : -> --."
         (cond
          ((memq char '(?\s ?\t ?\n ?\r ?\f)) (setq pos (1+ pos)))
          ((or (and (eq char ?/) (eq next ?/))
-              (and (eq char ?#) (or (= pos 0) (eq (aref text (1- pos)) ?\n))))
+              ;; `#' starts a (preprocessor) line, possibly indented.
+              (and (eq char ?#)
+                   (bp/agent-workflows--line-blank-before-p text pos)))
           (setq pos (or (string-search "\n" text pos) len)))
          ((and (eq char ?/) (eq next ?*))
           (let ((end (string-search "*/" text (+ pos 2))))
