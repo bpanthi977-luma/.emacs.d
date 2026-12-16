@@ -1,10 +1,13 @@
 #!/bin/sh
-# Hand a file, an external work link, or a workflow state to the human through
-# agent-sessions.
+# Hand a file, an external work link, a session state or a workflow to the
+# human through agent-sessions.
 #
 #   emacs-share file FILE [DESCRIPTION]
 #   emacs-share link linear|pr URL [LABEL]
 #   emacs-share state STATE|--clear
+#   emacs-share workflow --name NAME [--file FILE] [--description TEXT]
+#   emacs-share workflow --name NAME --state STEP [--comment TEXT]
+#   emacs-share workflow --name NAME --close [--comment TEXT]
 #
 # `emacs-share-file' is a compatibility symlink to this command.  When invoked
 # under that name it keeps accepting the original FILE [DESCRIPTION] syntax.
@@ -20,6 +23,9 @@ usage() {
     echo "Usage: emacs-share file FILE [DESCRIPTION]"
     echo "       emacs-share link linear|pr URL [LABEL]"
     echo "       emacs-share state STATE|--clear"
+    echo "       emacs-share workflow --name NAME [--file FILE] [--description TEXT]"
+    echo "       emacs-share workflow --name NAME --state STEP [--comment TEXT]"
+    echo "       emacs-share workflow --name NAME --close [--comment TEXT]"
   fi
 }
 
@@ -62,10 +68,31 @@ Works only inside an Emacs agent session terminal.
 
       Anything else is refused with the list Emacs accepts.
 
+  workflow --name NAME [--file FILE] [--description TEXT]
+      Share a plan as a Graphviz DOT digraph, from FILE or from stdin.  Give
+      nodes short ids (they are what the dashboard shows) and put prose in
+      label=; edge labels are optional.  Sharing an existing NAME replaces
+      its graph and reopens it if closed; its history and visit counts stay.
+
+  workflow --name NAME --state STEP [--comment TEXT]
+      Record entering STEP, a node id of NAME's graph.  The dashboard's state
+      column shows each open workflow's current step after the session
+      state.  A step with no edge from the previous one is still recorded,
+      and drawn dashed.  The comment says why, if that is worth saying.
+
+  workflow --name NAME --close [--comment TEXT]
+      Close the workflow when it is done or abandoned.  It leaves the state
+      column; its line stays under the session until the human removes it.
+
 Examples:
   emacs-share file plan.md "Plan for review"
   emacs-share link pr https://github.com/org/repo/pull/123
   emacs-share state BLOCKED
+  emacs-share workflow --name slot-test --file plan.dot --description "Test on a slot"
+  echo 'digraph { plan -> code -> test; test -> code [label="fails"] }' |
+    emacs-share workflow --name fix
+  emacs-share workflow --name fix --state test --comment "2 failures left"
+  emacs-share workflow --name fix --close
 EOF
 }
 
@@ -95,6 +122,19 @@ unquote() {
   printf '%s' "$1" | sed -e 's/^"//' -e 's/"$//' \
     -e 's/\\n/\
 /g' -e 's/\\t/	/g' -e 's/\\"/"/g' -e 's/\\\\/\\/g'
+}
+
+# Print FILE's absolute path without depending on realpath/readlink -f, which
+# differ across platforms.  The dashboard outlives the caller's directory.
+absolute() {
+  file_dir=$(dirname -- "$1")
+  file_base=$(basename -- "$1")
+  absolute_dir=$(cd -- "$file_dir" 2>/dev/null && pwd -P) ||
+    die "cannot resolve directory of: $1"
+  case "$absolute_dir" in
+    */) printf '%s\n' "$absolute_dir$file_base" ;;
+    *)  printf '%s\n' "$absolute_dir/$file_base" ;;
+  esac
 }
 
 call() {
@@ -129,16 +169,7 @@ case "$mode" in
     label=${2:-}
     [ -e "$file" ] || die "no such file: $file"
 
-    # Absolutize without depending on realpath/readlink -f, which differ
-    # across platforms.  The dashboard outlives the caller's working directory.
-    file_dir=$(dirname -- "$file")
-    file_base=$(basename -- "$file")
-    absolute_dir=$(cd -- "$file_dir" 2>/dev/null && pwd -P) ||
-      die "cannot resolve directory of: $file"
-    case "$absolute_dir" in
-      */) absolute_path="$absolute_dir$file_base" ;;
-      *)  absolute_path="$absolute_dir/$file_base" ;;
-    esac
+    absolute_path=$(absolute "$file") || exit 1
 
     need_session
     output=$(call "(bp/agent-sessions-share-file \"$(esc "$EMACS_AGENT_SESSION_ID")\" \"$(esc "$absolute_path")\" \"$(esc "$label")\" \"$(esc "$agent_session_id")\")")
@@ -172,6 +203,70 @@ case "$mode" in
     output=$(call "(bp/agent-sessions-share-link \"$(esc "$EMACS_AGENT_SESSION_ID")\" \"$(esc "$kind")\" \"$(esc "$url")\" \"$(esc "$label")\" \"$(esc "$agent_session_id")\")")
     case "$output" in
       Linked*) printf '%s\n' "$output" ;;
+      *) die "$output" ;;
+    esac
+    ;;
+
+  workflow)
+    name= file= description= step= comment= close=
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --close) close=1; shift; continue ;;
+        --name=*|--file=*|--description=*|--state=*|--comment=*)
+          option=${1%%=*}; value=${1#*=}; shift ;;
+        --name|--file|--description|--state|--comment)
+          [ $# -ge 2 ] || die "$1 needs a value"
+          option=$1; value=$2; shift 2 ;;
+        *) die "unknown workflow option: $1 (try '$program --help')" ;;
+      esac
+      case "$option" in
+        --name) name=$value ;;
+        --file) file=$value ;;
+        --description) description=$value ;;
+        --state) step=$value ;;
+        --comment) comment=$value ;;
+      esac
+    done
+    [ -n "$name" ] || die "workflow needs --name"
+
+    if [ -n "$close" ]; then
+      [ -z "$step$file$description" ] ||
+        die "--close takes only --name and --comment"
+      action=close
+    elif [ -n "$step" ]; then
+      [ -z "$file$description" ] ||
+        die "--state takes only --name and --comment; share the graph separately"
+      action=state
+    else
+      [ -z "$comment" ] || die "--comment goes with --state or --close"
+      action=define
+      if [ -n "$file" ]; then
+        [ -f "$file" ] || die "no such file: $file"
+        file=$(absolute "$file") || exit 1
+      elif [ ! -t 0 ]; then
+        # Emacs reads the graph from a file and stores its content, so stdin
+        # goes through one that only has to live until Emacs has answered.
+        : "${TMPDIR:=/tmp}"
+        file=$(mktemp "${TMPDIR%/}/emacs-share-workflow.XXXXXX") ||
+          die "cannot create a temporary file"
+        trap 'rm -f "$file"' EXIT
+        cat > "$file"
+      else
+        die "give the DOT graph with --file FILE or on stdin"
+      fi
+    fi
+
+    need_session
+    session=$(esc "$EMACS_AGENT_SESSION_ID")
+    agent=$(esc "$agent_session_id")
+    case "$action" in
+      define) form="(bp/agent-sessions-share-workflow \"$session\" \"$(esc "$name")\" \"$(esc "$file")\" \"$(esc "$description")\" \"$agent\")" ;;
+      state) form="(bp/agent-sessions-workflow-state \"$session\" \"$(esc "$name")\" \"$(esc "$step")\" \"$(esc "$comment")\" \"$agent\")" ;;
+      close) form="(bp/agent-sessions-workflow-close \"$session\" \"$(esc "$name")\" \"$(esc "$comment")\" \"$agent\")" ;;
+    esac
+    output=$(call "$form")
+    case "$output" in
+      "Shared workflow"*|Workflow*|"Closed workflow"*) printf '%s\n' "$output" ;;
       *) die "$output" ;;
     esac
     ;;
