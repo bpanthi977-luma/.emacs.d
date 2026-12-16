@@ -137,6 +137,9 @@ absolute() {
   esac
 }
 
+# Callers run this as `output=$(call ...) || exit 1': its `die' exits only the
+# command substitution, so without the `|| exit 1' the script would go on and
+# print a second, empty error line.
 call() {
   share_reply=$(emacsclient -e "$1" 2>&1) ||
     die "could not reach Emacs: $share_reply"
@@ -172,7 +175,7 @@ case "$mode" in
     absolute_path=$(absolute "$file") || exit 1
 
     need_session
-    output=$(call "(bp/agent-sessions-share-file \"$(esc "$EMACS_AGENT_SESSION_ID")\" \"$(esc "$absolute_path")\" \"$(esc "$label")\" \"$(esc "$agent_session_id")\")")
+    output=$(call "(bp/agent-sessions-share-file \"$(esc "$EMACS_AGENT_SESSION_ID")\" \"$(esc "$absolute_path")\" \"$(esc "$label")\" \"$(esc "$agent_session_id")\")") || exit 1
     case "$output" in
       Shared*) printf '%s\n' "$output" ;;
       *) die "$output" ;;
@@ -185,7 +188,7 @@ case "$mode" in
     [ "$state" = "--clear" ] && state=
 
     need_session
-    output=$(call "(bp/agent-sessions-share-state \"$(esc "$EMACS_AGENT_SESSION_ID")\" \"$(esc "$state")\" \"$(esc "$agent_session_id")\")")
+    output=$(call "(bp/agent-sessions-share-state \"$(esc "$EMACS_AGENT_SESSION_ID")\" \"$(esc "$state")\" \"$(esc "$agent_session_id")\")") || exit 1
     case "$output" in
       State*) printf '%s\n' "$output" ;;
       *) die "$output" ;;
@@ -200,7 +203,7 @@ case "$mode" in
     label=${3:-}
 
     need_session
-    output=$(call "(bp/agent-sessions-share-link \"$(esc "$EMACS_AGENT_SESSION_ID")\" \"$(esc "$kind")\" \"$(esc "$url")\" \"$(esc "$label")\" \"$(esc "$agent_session_id")\")")
+    output=$(call "(bp/agent-sessions-share-link \"$(esc "$EMACS_AGENT_SESSION_ID")\" \"$(esc "$kind")\" \"$(esc "$url")\" \"$(esc "$label")\" \"$(esc "$agent_session_id")\")") || exit 1
     case "$output" in
       Linked*) printf '%s\n' "$output" ;;
       *) die "$output" ;;
@@ -264,7 +267,6 @@ case "$mode" in
       state) form="(bp/agent-sessions-workflow-state \"$session\" \"$(esc "$name")\" \"$(esc "$step")\" \"$(esc "$comment")\" \"$agent\")" ;;
       close) form="(bp/agent-sessions-workflow-close \"$session\" \"$(esc "$name")\" \"$(esc "$comment")\" \"$agent\")" ;;
     esac
-    # `call' dies in this subshell with its own message; do not add a blank one.
     output=$(call "$form") || exit 1
     case "$output" in
       "Shared workflow"*|Workflow*|"Closed workflow"*) printf '%s\n' "$output" ;;
