@@ -1706,7 +1706,14 @@ order (e.g. for buffers with no creation stamp)."
        holder_kind TEXT    NOT NULL,
        holder_key  TEXT    NOT NULL,
        seen_id     INTEGER NOT NULL,
-       PRIMARY KEY (holder_kind, holder_key))")
+       PRIMARY KEY (holder_kind, holder_key))"
+
+    ;; Closed workers the user removed from the dashboard with `k'.  Keyed by
+    ;; log row, so the log itself keeps the record (and `R' still offers the
+    ;; session), and a worker resumed and closed again shows up again.
+    "CREATE TABLE IF NOT EXISTS closed_dismissed (
+       row_id       INTEGER PRIMARY KEY,
+       dismissed_at INTEGER NOT NULL)")
   "Statements that bring an empty or existing database up to date.
 Schema migrations are handled by `bp/agent-sessions--db-migrate'.")
 
@@ -5479,7 +5486,8 @@ of the file row above them: pressing `u' again there would act on that file."
 
 (defun bp/agent-sessions-kill ()
   "Kill the session at point, detach its shared file or link, or release a lock.
-On an empty folder heading, delete that folder.
+On an empty folder heading, delete that folder.  On a closed worker, remove
+it from the dashboard; on a closed-agents heading, remove all of them.
 Detaching drops only the dashboard pointer; files on disk and external targets
 are untouched.  Killing a session leaves the locks it holds held, shown as not
 running: a restored session still believes it holds them."
@@ -5490,6 +5498,7 @@ running: a restored session still believes it holds them."
         ((let ((section (magit-current-section)))
            (and section (eq (oref section type) 'bp/agent-session-folder)))
          (bp/agent-sessions--delete-empty-folder-at-point))
+        ((bp/agent-orchestration--kill-closed-at-point))
         (t (bp/agent-sessions--kill-attachment-or-session))))
 
 (defun bp/agent-sessions--delete-empty-folder-at-point ()
@@ -8544,17 +8553,18 @@ newer row, which takes it off the list."
       (dolist (r (sqlite-select
                   bp/agent-sessions--db
                   "SELECT a.agent_sid, a.agent_type, a.worktree, a.label, a.title,
-                          a.parent_sid, a.parent_label, a.closed_at
+                          a.parent_sid, a.parent_label, a.closed_at, a.id
                      FROM sessions a
                     WHERE a.close_reason = 'closed'
+                      AND a.id NOT IN (SELECT row_id FROM closed_dismissed)
                       AND a.parent_sid IS NOT NULL
                       AND a.agent_sid IS NOT NULL AND a.agent_type IS NOT NULL
                       AND NOT EXISTS (SELECT 1 FROM sessions b
                                        WHERE b.agent_sid = a.agent_sid
                                          AND b.id > a.id)
                     ORDER BY a.closed_at DESC, a.id DESC"))
-        (pcase-let ((`(,sid ,type ,worktree ,label ,title ,psid ,plabel ,closed) r))
-          (push (list :agent-sid sid :agent-type type :worktree worktree
+        (pcase-let ((`(,sid ,type ,worktree ,label ,title ,psid ,plabel ,closed ,id) r))
+          (push (list :row-id id :agent-sid sid :agent-type type :worktree worktree
                       :label label :title title
                       :branched-from (cons psid plabel)
                       :closed-at closed :reason "closed")
@@ -8707,6 +8717,44 @@ one level in.  LIVE is `bp/agent-orchestration--live-agent-sids'."
         (seq-find (lambda (row) (equal (plist-get row :agent-sid) sid))
                   (and bp/agent-orchestration--closed
                        (gethash parent bp/agent-orchestration--closed)))))))
+
+(defun bp/agent-orchestration--dismiss-closed (rows)
+  "Remove closed-worker ROWS from the dashboard, keeping them in the log."
+  (let ((db (bp/agent-sessions--db))
+        (now (bp/agent-sessions--now)))
+    (with-sqlite-transaction db
+      (dolist (row rows)
+        (sqlite-execute db "INSERT OR IGNORE INTO closed_dismissed VALUES (?, ?)"
+                        (list (plist-get row :row-id) now))))
+    (bp/agent-orchestration--closed-reload)))
+
+(defun bp/agent-orchestration--kill-closed-at-point ()
+  "Remove the closed worker at point, or every one under the heading at point.
+Returns non-nil when point was on either.  Only the dashboard line goes: the
+session log keeps the session, so `R' can still resume it."
+  (let ((section (magit-current-section)))
+    (pcase (and section (oref section type))
+      ('bp/agent-session-closed-row
+       (let ((row (bp/agent-orchestration--closed-row-at-point))
+             (ident (bp/agent-sessions--neighbour-ident section)))
+         (when row
+           (bp/agent-orchestration--dismiss-closed (list row))
+           (bp/agent-sessions--refresh)
+           (bp/agent-sessions--goto-ident ident)
+           (message "Removed %s from closed agents (R can still resume it)."
+                    (or (plist-get row :title) (plist-get row :agent-sid))))
+         t))
+      ('bp/agent-session-closed-group
+       (let ((rows (bp/agent-orchestration--closed-rows
+                    (oref section value)
+                    (bp/agent-orchestration--live-agent-sids)))
+             (ident (bp/agent-sessions--neighbour-ident section)))
+         (bp/agent-orchestration--dismiss-closed rows)
+         (bp/agent-sessions--refresh)
+         (bp/agent-sessions--goto-ident ident)
+         (message "Removed %d closed agent%s (R can still resume them)."
+                  (length rows) (if (= 1 (length rows)) "" "s"))
+         t)))))
 
 (defun bp/agent-orchestration-resume-closed (row)
   "Resume the closed worker logged as ROW, as its parent's worker again.
