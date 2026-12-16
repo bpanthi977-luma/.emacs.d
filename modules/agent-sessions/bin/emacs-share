@@ -264,7 +264,8 @@ case "$mode" in
       state) form="(bp/agent-sessions-workflow-state \"$session\" \"$(esc "$name")\" \"$(esc "$step")\" \"$(esc "$comment")\" \"$agent\")" ;;
       close) form="(bp/agent-sessions-workflow-close \"$session\" \"$(esc "$name")\" \"$(esc "$comment")\" \"$agent\")" ;;
     esac
-    output=$(call "$form")
+    # `call' dies in this subshell with its own message; do not add a blank one.
+    output=$(call "$form") || exit 1
     case "$output" in
       "Shared workflow"*|Workflow*|"Closed workflow"*) printf '%s\n' "$output" ;;
       *) die "$output" ;;
