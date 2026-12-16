@@ -83,40 +83,27 @@ Return an alist of the observable launch and graph interactions."
       (delete-directory brief-dir t)
       (delete-directory worktree t))))
 
+;; The real reader: the graph program built from `agent-graph/'.
 (defmacro bp/agent-graph-operations-test--with-real-store (&rest body)
-  "Run BODY against temporary graph storage, bound as `directory'.
+  "Run BODY against a temporary outbox root, bound as `directory'.
 The control journal id and its sequence cache are rebound too, so a test never
-appends to the live Emacs's journal."
+appends to the live Emacs's journal.  Skipped until the graph program is built."
   (declare (indent 0) (debug t))
   `(let ((directory (make-temp-file "agent-graph-operations-" t))
-         (bp/agent-graph-node-executable (executable-find "node"))
          (bp/agent-graph--control-id "emacs-control-test-1")
          (bp/agent-graph--control-sequences (make-hash-table :test 'equal)))
-     (skip-unless bp/agent-graph-node-executable)
-     (let ((bp/agent-graph-db-file (expand-file-name "graph.db" directory))
-           (bp/agent-graph-outbox-root (expand-file-name "outbox/" directory)))
+     (skip-unless (file-executable-p bp/agent-graph-executable))
+     (let ((bp/agent-graph-outbox-root (expand-file-name "outbox/" directory)))
        (unwind-protect
            (progn ,@body)
          (ignore-errors (delete-directory directory t))))))
 
 (defun bp/agent-graph-operations-test--query ()
-  "Scan and return the current graph from a fresh Node GraphStore."
+  "Return the graph the graph program reads from the temporary outboxes."
   (with-temp-buffer
-    (let* ((process-environment (copy-sequence process-environment))
-           (source (expand-file-name "agent-graph.mjs" bp/agent-graph--dir))
-           (script (format (concat "import {GraphStore} from %S;"
-                                   "const s=new GraphStore({file:process.env.AGENT_GRAPH_DB,"
-                                   "outboxRoot:process.env.AGENT_GRAPH_OUTBOX_ROOT});"
-                                   "const r=s.scan();"
-                                   "process.stdout.write(JSON.stringify({...s.query({reconcile:false}),"
-                                   "scan_errors:r.errors}));s.close();")
-                           source))
-           (status nil))
-      (setenv "AGENT_GRAPH_DB" (expand-file-name bp/agent-graph-db-file))
-      (setenv "AGENT_GRAPH_OUTBOX_ROOT"
-              (expand-file-name bp/agent-graph-outbox-root))
-      (setq status (call-process bp/agent-graph-node-executable nil t nil
-                                 "--input-type=module" "--eval" script))
+    (let ((status (call-process bp/agent-graph-executable nil (list t nil) nil
+                                "--json" "--outbox"
+                                (expand-file-name bp/agent-graph-outbox-root))))
       (unless (equal status 0)
         (ert-fail (format "Graph query failed (%s): %s" status (buffer-string))))
       (goto-char (point-min))

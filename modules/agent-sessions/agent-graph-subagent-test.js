@@ -4,6 +4,7 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const { spawnSync } = require("node:child_process");
 
 // Run as `node -e 'require("./agent-graph-subagent-test.js")'`.  The launcher
 // intentionally resolves a normal `pi` executable when argv[1] is not a script.
@@ -57,7 +58,6 @@ test("real subagent single, parallel and chain launches preserve causality", asy
   t.after(() => { for(const key of Object.keys(process.env)) delete process.env[key]; Object.assign(process.env,saved); });
   for(const key of Object.keys(process.env)) if(key.startsWith("AGENT_GRAPH_")) delete process.env[key];
   process.env.AGENT_GRAPH_OUTBOX_ROOT = path.join(root,"outbox");
-  process.env.AGENT_GRAPH_TRANSPORT = path.join(root,"no-collector.json");
   process.env.EMACS_AGENT_SESSION_ID = "parent-terminal";
   process.env.EMACS_AGENT_COORDINATOR = "parent-coordinator";
   process.env.ORCA_PANE_KEY = "parent-pane";
@@ -119,13 +119,14 @@ test("real subagent single, parallel and chain launches preserve causality", asy
   assert.equal(events.filter(e=>e.kind==="invocation_ended").length,5);
   assert.equal(events.filter(e=>e.kind==="spawn_finished").length,5);
   assert.ok(events.every(e=>e.schema_version===1));
-  const {GraphStore} = await import(path.join(__dirname,"agent-graph.mjs"));
-  const store = new GraphStore({file:path.join(root,"graph.db"),outboxRoot:path.join(root,"unused")});
-  store.ingest(events);
-  const projected = store.query({reconcile:false});
+  const reader = path.join(__dirname,"agent-graph","target","release","agent-graph");
+  if (!fs.existsSync(reader)) return t.skip("agent-graph not built");
+  const run = spawnSync(reader,["--json","--outbox",path.join(root,"outbox")],{encoding:"utf8"});
+  assert.equal(run.status,0,run.stderr);
+  const projected = JSON.parse(run.stdout);
+  assert.deepEqual(projected.scan_errors,[]);
   assert.equal(projected.counts.nodes,6);
   assert.equal(projected.edges.filter(e=>e.kind==="spawn").length,5);
   assert.equal(projected.roots.length,1);
   assert.equal(projected.roots[0],parentId);
-  store.close();
 });

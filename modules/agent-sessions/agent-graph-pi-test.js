@@ -5,7 +5,6 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
-const http = require("node:http");
 const { spawnSync } = require("node:child_process");
 const graph = require("./agent-graph-pi.ts");
 
@@ -19,6 +18,17 @@ function readEvents(root) {
     const file = path.join(root, id, "events.jsonl");
     return fs.readFileSync(file, "utf8").split("\n").filter(Boolean).map(line => ({ id, ...JSON.parse(line) }));
   });
+}
+// The graph program's reading of ROOT, which must accept every line.  Skips
+// the test when the program has not been built (cargo build --release).
+const reader = path.join(__dirname, "agent-graph", "target", "release", "agent-graph");
+function readable(t, root) {
+  if (!fs.existsSync(reader)) { t.skip("agent-graph not built"); return null; }
+  const run = spawnSync(reader, ["--json", "--outbox", root], { encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  const graph = JSON.parse(run.stdout);
+  assert.deepEqual(graph.scan_errors, []);
+  return graph;
 }
 function identity(id = "parent-0001", root = "root-0001") {
   return { root_trace_id: root, agent_instance_id: id, parent_instance_id: null,
@@ -39,7 +49,6 @@ function environment(t, root) {
     if (key.startsWith("AGENT_GRAPH_")) delete process.env[key];
   }
   process.env.AGENT_GRAPH_OUTBOX_ROOT = root;
-  process.env.AGENT_GRAPH_TRANSPORT = path.join(root, "missing-transport.json");
   t.after(() => {
     for (const key of Object.keys(process.env)) delete process.env[key];
     Object.assign(process.env, saved);
@@ -67,7 +76,7 @@ test("journals process-local invocations with private files and no prompt bodies
   assert.ok(!JSON.stringify(events).includes("a very private prompt"));
   assert.equal(fs.statSync(path.join(root, id)).mode & 0o777, 0o700);
   assert.equal(fs.statSync(path.join(root, id, "events.jsonl")).mode & 0o777, 0o600);
-  const duplicate = new graph.GraphJournal({ identity: identityFrom(journal.identity), rootDir: root, publish: false });
+  const duplicate = new graph.GraphJournal({ identity: identityFrom(journal.identity), rootDir: root });
   assert.equal(duplicate.record("test").source_seq, events.length + 1);
 });
 function identityFrom(value) { return { ...value }; }
@@ -90,7 +99,6 @@ test("ordinary tool execution produces no journal calls by default", t => {
 });
 
 test("AGENT_GRAPH_TOOL_TRACE=1 opts into bounded tool metadata without content", async t => {
-  const {validateEnvelope} = await import("./agent-graph.mjs");
   const root = temporary(t); environment(t, root);
   process.env.AGENT_GRAPH_TOOL_TRACE = "1";
   const h = harness(root);
@@ -104,7 +112,7 @@ test("AGENT_GRAPH_TOOL_TRACE=1 opts into bounded tool metadata without content",
     toolCallId, toolName, isError:true, result:{output:privateBody},
   }, h.ctx);
   const events = readEvents(root);
-  events.forEach(validateEnvelope);
+  readable(t, root);
   const tools = events.filter(e => e.kind === "tool_started" || e.kind === "tool_ended");
   assert.deepEqual(tools.map(e => e.kind), ["tool_started", "tool_ended"]);
   assert.ok(tools.every(e => e.payload.tool_call_id === "c".repeat(128)));
@@ -154,18 +162,17 @@ test("spawn is journalled before launch and a real child adopts assigned identit
   assert.ok(all.some(e => e.kind === "spawn_finished" && e.payload.exit_code === 0));
 });
 
-test("real spawn output satisfies collector schema and old children cannot collide after resume", async t => {
-  const {validateEnvelope} = await import("./agent-graph.mjs");
+test("real spawn output is accepted by the graph reader and old children cannot collide after resume", async t => {
   const root = temporary(t); environment(t, root);
   const h = harness(root), firstId = graph.activeGraphJournal().identity.agent_instance_id;
   const child = graph.prepareSubagent("worker", "task", "/tmp", "call-1");
-  readEvents(root).forEach(validateEnvelope); // Actual producer output, not a hand-written clone.
+  readable(t, root); // Actual producer output, not a hand-written clone.
   h.handlers.get("session_shutdown")({reason:"new"}, h.ctx);
   h.handlers.get("session_start")({reason:"new"}, {...h.ctx,sessionManager:{getSessionId:()=>"new-session"}});
   const secondId = graph.activeGraphJournal().identity.agent_instance_id;
   assert.notEqual(firstId, secondId);
   child.attempted(99999); child.finished(0); // Late callback from old invocation.
-  const all = readEvents(root); all.forEach(validateEnvelope);
+  const all = readEvents(root); readable(t, root);
   for (const id of new Set(all.map(e=>e.agent_instance_id))) {
     const sequences = all.filter(e=>e.agent_instance_id===id).map(e=>e.source_seq);
     assert.equal(new Set(sequences).size,sequences.length);
@@ -174,7 +181,6 @@ test("real spawn output satisfies collector schema and old children cannot colli
 });
 
 test("passive wait events are bounded, schema-compatible, and ignore unrelated tool input", async t => {
-  const {validateEnvelope} = await import("./agent-graph.mjs");
   const root = temporary(t); environment(t, root);
   const h = harness(root);
   const start = h.handlers.get("tool_execution_start");
@@ -218,7 +224,7 @@ test("passive wait events are bounded, schema-compatible, and ignore unrelated t
   });
 
   const events = readEvents(root);
-  events.forEach(validateEnvelope);
+  readable(t, root);
   const started = events.filter(e => e.kind === "wait_started");
   const ended = events.filter(e => e.kind === "wait_ended");
   assert.deepEqual(started.map(e => e.payload.wait_id),
@@ -235,7 +241,6 @@ test("passive wait events are bounded, schema-compatible, and ignore unrelated t
 });
 
 test("a late wait end uses its starting journal after invocation replacement", async t => {
-  const {validateEnvelope} = await import("./agent-graph.mjs");
   const root = temporary(t); environment(t, root);
   const h = harness(root);
   const firstId = graph.activeGraphJournal().identity.agent_instance_id;
@@ -251,7 +256,7 @@ test("a late wait end uses its starting journal after invocation replacement", a
 
   h.handlers.get("tool_execution_end")({toolCallId:"old-wait", toolName:"bash", isError:false}, h.ctx);
   const events = readEvents(root);
-  events.forEach(validateEnvelope);
+  readable(t, root);
   const waits = events.filter(e => e.kind === "wait_started" || e.kind === "wait_ended");
   assert.deepEqual(waits.map(e => e.kind), ["wait_started", "wait_ended"]);
   assert.ok(waits.every(e => e.agent_instance_id === firstId));
@@ -275,48 +280,14 @@ test("parallel child preparations have unique IDs and contiguous per-parent sequ
   assert.deepEqual(all.map(e => e.source_seq), all.map((_, i) => i + 1));
 });
 
-test("publishes in sequence, writes atomic checkpoints, and sends no prompt", async t => {
-  const root = temporary(t); environment(t, root);
-  const batches = [];
-  const server = http.createServer((req, res) => {
-    let data = ""; req.setEncoding("utf8");
-    req.on("data", chunk => { data += chunk; });
-    req.on("end", () => { batches.push(JSON.parse(data)); res.writeHead(200, {"Content-Type":"application/json"}); res.end("{}"); });
-  });
-  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise(resolve => server.close(resolve)));
-  const transport = path.join(root, "transport.json");
-  fs.writeFileSync(transport, JSON.stringify({url:`http://127.0.0.1:${server.address().port}/hook/graph/event`, token:"test"}));
-  process.env.AGENT_GRAPH_TRANSPORT = transport;
-  const journal = new graph.GraphJournal({identity: identity(), rootDir: root});
-  journal.record("one", {private:"not-a-prompt"});
-  for(let i=0; i<120; i++) journal.record("many", {i});
-  const ackFile = path.join(root, "parent-0001", "ack.json");
-  await assert.doesNotReject(async () => {
-    const deadline = Date.now() + 5000;
-    while(!fs.existsSync(ackFile) || JSON.parse(fs.readFileSync(ackFile)).up_to_seq !== 121) {
-      if(Date.now() > deadline) throw new Error("publisher did not drain: ack="+
-        (fs.existsSync(ackFile) ? fs.readFileSync(ackFile,"utf8") : "missing")+
-        " error="+journal.publishError+" batches="+JSON.stringify(batches.map(b=>b.events.map(e=>e.source_seq))));
-      await new Promise(resolve => setTimeout(resolve, 20));
-    }
-  });
-  const received = batches.flatMap(batch => batch.events);
-  assert.equal(received.length, 121);
-  assert.deepEqual(received.map(e => e.source_seq), Array.from({length:121}, (_,i)=>i+1));
-  assert.ok(batches.every(batch => batch.events.length <= 100));
-  assert.equal(received[0].event_id.length, 36);
-});
-
-test("missing collector leaves records intact, with no ReactPi diagnostics or model text", t => {
+test("records stay local, with no ReactPi diagnostics or model text", t => {
   const root = temporary(t); environment(t, root);
   const journal = new graph.GraphJournal({identity:identity(), rootDir:root});
   const event = journal.record("agent_started", {private:"value"});
   assert.equal(event.source_seq, 1);
-  journal.schedulePump(0);
   assert.ok(fs.readFileSync(journal.eventsFile, "utf8").includes("private"));
   assert.doesNotThrow(() => journal.record("turn_started", {prompt:"should never be supplied"}));
-  assert.equal(fs.existsSync(journal.ackFile), false);
+  assert.deepEqual(fs.readdirSync(path.dirname(journal.eventsFile)), ["events.jsonl"]);
 });
 
 test("failed durable append does not throw a model-side telemetry error", t => {
@@ -327,7 +298,7 @@ test("failed durable append does not throw a model-side telemetry error", t => {
   assert.equal(journal.record("agent_started", {}), null);
   // Ordinary lifecycle events tolerate disk failures. prepareSubagent is the
   // deliberate exception: it must not pretend to have recorded the edge.
-  assert.throws(() => new graph.GraphJournal({identity:identity("../../escape"), rootDir:root, publish:false}), /Invalid/);
+  assert.throws(() => new graph.GraphJournal({identity:identity("../../escape"), rootDir:root}), /Invalid/);
 });
 
 test("an extension importing the producer through Pi's isolated loader sees the active invocation", async t => {
