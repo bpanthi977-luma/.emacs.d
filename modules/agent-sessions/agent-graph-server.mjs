@@ -220,6 +220,14 @@ export class GraphServer {
     if(pathname==="/graph/events") {
       const q=this.query(request),at=q.get("at"),start=q.get("start"),end=q.get("end");
       if(at&&!validTime(at) || start&&!validTime(start) || end&&!validTime(end)) return this.respond(response,400,{error:"invalid time"});
+      // changes=1: only the events that change the graph, for playback and
+      // stepping.  It takes a time window, a limit and tail, nothing else.
+      if(q.get("changes")==="1") {
+        if(q.get("kind")||q.get("agent")||q.get("before")) return this.respond(response,400,{error:"changes takes only start, end, at, limit and tail"});
+        const until=[validTime(end),validTime(at)].filter(Boolean).sort()[0]||null;
+        return this.respond(response,200,{events:this.store.changedEvents({start:validTime(start),end:until,
+          limit:q.get("limit")||1000,tail:q.get("tail")==="1"})});
+      }
       return this.respond(response,200,{events:this.store.rows({at,start,end,kind:q.get("kind"),
         agent:q.get("agent"),before:q.get("before")?Number(q.get("before")):null,limit:q.get("limit")||1000,
         tail:q.get("tail")==="1"})

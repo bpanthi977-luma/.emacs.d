@@ -119,9 +119,28 @@ export function projectEvents(events, options = {}) {
     .sort((a,b) => a.e.occurred_at.localeCompare(b.e.occurred_at) ||
       (a.e.agent_instance_id===b.e.agent_instance_id ? a.e.source_seq-b.e.source_seq : 0) ||
       a.e.agent_instance_id.localeCompare(b.e.agent_instance_id) || a.index-b.index);
+  // With options.marks, note which events change what the page draws: an
+  // agent appearing, or its status, label, parent or runtime changing; or a
+  // drawn relationship appearing.  Every node and edge an event touches goes
+  // through node() or edge(), which remember how it looked before; once the
+  // event is applied, a different look marks it.  Heartbeats, tool counts
+  // and repeated turns leave everything as it was.
+  const marking = Boolean(options.marks), changes = [];
+  let touched = null, marked = null;
+  const nodeLook = n => n && `${n.status}\0${n.label}\0${n.parent_instance_id}\0${n.runtime_type}`;
+  const edgeLook = e => e && `${e.from}\0${e.to}`;
+  function settle() {
+    if (!touched) return;
+    for (const [key,before] of touched) {
+      const after = key.startsWith("n:") ? nodeLook(nodes.get(key.slice(2))) : edgeLook(edges.get(key.slice(2)));
+      if (after !== before) { changes.push(marked.event_id); break; }
+    }
+    touched = null;
+  }
   function node(id, event, fields = {}) {
     if (!validId(id)) id = `invalid-${randomUUID()}`;
     let n = nodes.get(id);
+    if (touched && !touched.has(`n:${id}`)) touched.set(`n:${id}`,nodeLook(n));
     if (!n) { n = blankNode(id,event); nodes.set(id,n); }
     for (const [key,value] of Object.entries(fields)) {
       if (value === undefined || value === null) continue;
@@ -144,6 +163,8 @@ export function projectEvents(events, options = {}) {
   }
   function edge(kind,id,event,fields = {}) {
     let e = edges.get(edgeKey(kind,id));
+    // The page never draws the child link that mirrors a spawn.
+    if (touched && kind !== "child" && !touched.has(`e:${edgeKey(kind,id)}`)) touched.set(`e:${edgeKey(kind,id)}`,edgeLook(e));
     if (!e) {
       e = {id,kind,first_at:event.occurred_at,last_at:event.occurred_at,status:"recorded"};
       edges.set(edgeKey(kind,id),e);
@@ -179,6 +200,8 @@ export function projectEvents(events, options = {}) {
   const SUBJECTLESS = new Set(["spawn_requested","spawn_role","spawn_attempted","spawn_finished",
     "mail_sent","mail_delivered","mail_read","mail_shell_deferred"]);
   for (const {e:event,index} of ordered) {
+    settle();
+    if (marking) { touched = new Map(); marked = event; }
     const p = event.payload;
     // An agent's events are about itself.  A control-plane event is about the
     // agent its subject names, or (legacy spawns, mail) about no agent at all.
@@ -304,6 +327,7 @@ export function projectEvents(events, options = {}) {
       }
     }
   }
+  settle();
   for (const n of nodes.values()) {
     if (at && n.heartbeat_at && n.heartbeat_at > at) n.heartbeat_at = null;
     if (reconciling && n.status==="starting" && !n.session_started) {
@@ -343,7 +367,8 @@ export function projectEvents(events, options = {}) {
   return {schema_version:GRAPH_SCHEMA_VERSION,range,nodes:Object.fromEntries([...nodes.values()].map(n=>[n.id,n])),
     edges:[...edges.values()].sort((a,b)=>a.first_at.localeCompare(b.first_at)||a.id.localeCompare(b.id)),
     roots,spawns:[...spawns.values()],messages:[...messages.values()],events:selected,
-    conflicts,counts:{nodes:nodes.size,edges:edges.size,events:selected.length}};
+    conflicts,counts:{nodes:nodes.size,edges:edges.size,events:selected.length},
+    ...(marking ? {changes} : {})};
 }
 
 export const GRAPH_TABLES = [
@@ -561,8 +586,12 @@ export class GraphStore extends EventEmitter {
     try {
       // null means load the journal inside the caller's transaction, not no
       // events. Only an explicitly supplied empty array means project zero.
-      const projection = projectEvents(events==null ? this.journal().entries.map(entry=>entry.event)
-        : events.map(row=>this.publicEvent(row)),{reconcile:false});
+      const journal=events==null ? this.journal() : null;
+      const projection = projectEvents(journal ? journal.entries.map(entry=>entry.event)
+        : events.map(row=>this.publicEvent(row)),{reconcile:false,marks:Boolean(journal)});
+      // The same replay says which events changed the graph; keep that for
+      // the timeline rather than replaying again when it is asked for.
+      if(journal) this.rememberChanges(journal,projection.changes);
       // Every ingest lands here, so rewriting all 9.5k agents and 16k edges
       // each time blocked the collector for a second. Only rows whose state
       // changed are written, compared against what the tables hold, so a
@@ -616,18 +645,44 @@ export class GraphStore extends EventEmitter {
     this.projections=new Map();
     return this.journalCache;
   }
-  /** How many events fell in each of `bins' equal slices of [start, end]
-   * (default: the whole journal), for the timeline's tick marks. */
+  rememberChanges(journal,ids) {
+    const changed=new Set(ids);
+    this.changeCache={stamp:journal.stamp,entries:journal.entries.filter(entry=>changed.has(entry.event.event_id))};
+  }
+  /** The journal entries that change what the page draws, in replay order.
+   * Playback and stepping move through these: a heartbeat or a tool call
+   * would be a frame where nothing moves. */
+  changes() {
+    const journal=this.journal();
+    if(this.changeCache?.stamp!==journal.stamp)
+      this.rememberChanges(journal,projectEvents(journal.entries.map(entry=>entry.event),{reconcile:false,marks:true}).changes);
+    return this.changeCache.entries;
+  }
+  /** The graph-changing events in [start, end], oldest first; with tail, the
+   * newest `limit' of them. */
+  changedEvents({start=null,end=null,limit=1000,tail=false}={}) {
+    const entries=this.changes(),bound=limit===Infinity?Infinity:Math.min(Math.max(Number(limit)||1000,1),10000);
+    const first=(time,inclusive)=>{let low=0,high=entries.length;
+      while(low<high) {const mid=(low+high)>>1;if(entries[mid].at<time||!inclusive&&entries[mid].at===time)low=mid+1;else high=mid;}
+      return low;};
+    const from=start?first(start,true):0,to=end?first(end,false):entries.length;
+    const slice=tail?entries.slice(Math.max(from,to-bound),to):entries.slice(from,Math.min(to,from+bound));
+    return slice.map(entry=>entry.event);
+  }
+  /** How many graph-changing events fell in each of `bins' equal slices of
+   * [start, end] (default: the whole journal), for the timeline's tick
+   * marks.  earliest, latest and total still describe every event. */
   timeline({start=null,end=null,bins=200}={}) {
     const bounds=this.db.prepare("SELECT min(occurred_at) AS earliest,max(occurred_at) AS latest,count(*) AS total FROM graph_events").get();
     const count=Math.min(Math.max(Math.floor(Number(bins))||200,1),2000);
     const from=start||bounds.earliest,to=end||bounds.latest;
-    const result={earliest:bounds.earliest,latest:bounds.latest,total:bounds.total,start:from,end:to,bins:new Array(count).fill(0)};
+    const result={earliest:bounds.earliest,latest:bounds.latest,total:bounds.total,changes:0,start:from,end:to,bins:new Array(count).fill(0)};
     if(!from||!to) return result;
     const low=Date.parse(from),span=Math.max(1,Date.parse(to)-low);
-    for(const {occurred_at:time} of this.db.prepare(
-      "SELECT occurred_at FROM graph_events WHERE occurred_at>=? AND occurred_at<=?").all(from,to))
-      result.bins[Math.min(count-1,Math.floor((Date.parse(time)-low)/span*count))]++;
+    for(const event of this.changedEvents({start:from,end:to,limit:Infinity})) {
+      result.changes++;
+      result.bins[Math.min(count-1,Math.floor((Date.parse(event.occurred_at)-low)/span*count))]++;
+    }
     return result;
   }
   publicEvent(row) {
