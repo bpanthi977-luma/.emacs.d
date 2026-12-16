@@ -1237,6 +1237,78 @@ old screen.  Mail used to wait there until the human submitted a prompt."
           (when (buffer-live-p buf)
             (kill-buffer buf)))))))
 
+;;; Children nest under their parent across worktrees
+
+(defun bp/agent-sessions-test--placed-entries ()
+  "A parent in worktree A, its worker in B, the worker's worker in C, and a
+loner in C.  Directories are real so canonical paths resolve."
+  (let ((root (file-name-as-directory (make-temp-file "agent-nest-" t))))
+    (dolist (d '("a" "b" "c")) (make-directory (expand-file-name d root)))
+    (cl-flet ((entry (id sid parent wt)
+                (list :id id :title id
+                      :session (list :agent-session-id sid :agent-type "pi"
+                                     :status 'stopped
+                                     :branched-from (and parent (cons parent "p"))
+                                     :repo "repo" :repo-root root
+                                     :worktree wt :worktree-name wt
+                                     :worktree-path (expand-file-name wt root)))))
+      (list root
+            (list (entry "1-1" "parent" nil "a")
+                  (entry "1-2" "worker" "parent" "b")
+                  (entry "1-3" "grandchild" "worker" "c")
+                  (entry "1-4" "loner" "gone" "c"))))))
+
+(ert-deftest bp/agent-sessions-children-are-grouped-with-their-topmost-parent ()
+  (pcase-let ((`(,root ,entries) (bp/agent-sessions-test--placed-entries)))
+    (unwind-protect
+        (let* ((placed (bp/agent-sessions--place-children entries))
+               (group-wt (lambda (id)
+                           (plist-get (bp/agent-sessions--group-session
+                                       (seq-find (lambda (e)
+                                                   (equal id (plist-get e :id)))
+                                                 placed))
+                                      :worktree-name))))
+          (should (equal "a" (funcall group-wt "1-1")))
+          (should (equal "a" (funcall group-wt "1-2")))
+          (should (equal "a" (funcall group-wt "1-3")))
+          ;; A parent that is not running places nothing.
+          (should (equal "c" (funcall group-wt "1-4")))
+          ;; The row still describes the child itself.
+          (should (equal "b" (plist-get (plist-get (nth 1 placed) :session)
+                                        :worktree-name))))
+      (delete-directory root t))))
+
+(ert-deftest bp/agent-sessions-nested-child-names-its-own-worktree ()
+  (pcase-let ((`(,root ,entries) (bp/agent-sessions-test--placed-entries)))
+    (unwind-protect
+        (with-temp-buffer
+          (bp/agent-sessions-mode)
+          (let ((inhibit-read-only t)
+                (bp/agent-sessions-group-by-folder nil)
+                (bp/agent-sessions--row-status nil)
+                (bp/agent-orchestration--closed nil))
+            (cl-letf (((symbol-function 'bp/agent-sessions--session-state)
+                       (lambda (_) nil))
+                      ((symbol-function 'bp/agent-orchestration--row-badge)
+                       (lambda (_) ""))
+                      ((symbol-function 'bp/agent-sessions--folder-for-session)
+                       (lambda (_) nil))
+                      ((symbol-function 'bp/agent-sessions--insert-note) #'ignore)
+                      ((symbol-function 'bp/agent-sessions--insert-workflows) #'ignore)
+                      ((symbol-function 'bp/agent-sessions--insert-links) #'ignore)
+                      ((symbol-function 'bp/agent-sessions--insert-files) #'ignore)
+                      ((symbol-function 'bp/agent-locks--insert-session-locks) #'ignore))
+              (magit-insert-section (bp/agent-sessions-root)
+                (bp/agent-sessions--insert-entries
+                 (seq-take (bp/agent-sessions--place-children entries) 3)))
+              (let ((lines (split-string (buffer-string) "\n" t)))
+                ;; Nested in order, each one level deeper, naming its worktree.
+                (should (string-match-p "1-1$" (nth 0 lines)))
+                (should (string-match-p "1-2  @b" (nth 1 lines)))
+                (should (string-match-p "1-3  @c" (nth 2 lines)))
+                (should-not (string-match-p "↳ from" (buffer-string)))))))
+      (delete-directory root t))))
+
 ;;; Closing workers
 
 (defmacro bp/agent-orchestration-test--with-worker (&rest body)
