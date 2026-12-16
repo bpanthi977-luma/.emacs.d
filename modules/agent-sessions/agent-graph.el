@@ -749,13 +749,67 @@ same terminal (Claude's /clear) ends the old invocation and adopts the new."
       (bp/agent-graph--register-worker-1
        (current-buffer) (bp/agent-graph--adopt-session type agent-session-id)))))
 
-(defun bp/agent-graph-worker-hook (buffer agent-type event-name agent-session-id)
+(defconst bp/agent-graph--wait-command-regexp
+  (concat "\\(?:\\`\\|&&\\|||\\|[;|\n]\\)[ \t\n]*"
+          "\\(?:[A-Za-z_][A-Za-z0-9_]*=[^ \t\n]+[ \t\n]+\\)*"
+          "\\(?:command[ \t\n]+\\)?\\(?:[^ \t\n]*/\\)?emacs-agent[ \t\n]+"
+          "\\(wait\\|send-and-wait\\)\\(?:[ \t\n]\\|\\'\\)")
+  "Match an `emacs-agent' wait in command position, as the Pi producer does.
+Group 1 is the operation.  Only the operation is kept, never the command.")
+
+(defvar-local bp/agent-graph--tool-waits nil
+  "Hash of tool call id to `started' or `ended' for this terminal's waits.
+Hooks arrive unordered, so a wait's end can be handled before its start.")
+
+(defun bp/agent-graph--wait-operation (payload)
+  "Return the `emacs-agent' wait operation a tool hook PAYLOAD runs, or nil."
+  (let* ((input (and (hash-table-p payload)
+                     (equal (gethash "tool_name" payload) "Bash")
+                     (gethash "tool_input" payload)))
+         (command (and (hash-table-p input) (gethash "command" input))))
+    (and (stringp command)
+         (string-match bp/agent-graph--wait-command-regexp command)
+         (match-string 1 command))))
+
+(defun bp/agent-graph--tool-hook (subject event-name payload)
+  "Record a supervision wait from a PreToolUse or PostToolUse PAYLOAD.
+SUBJECT is the payload for the waiting agent, from `--worker-child'.  The
+wait is keyed by the tool call id, which both hooks carry.  An end handled
+before its start keeps the edge `returned': the late start is dropped rather
+than reopening a wait that is already over."
+  (when-let* (((member event-name '("PreToolUse" "PostToolUse")))
+              (operation (bp/agent-graph--wait-operation payload))
+              (call-id (bp/agent-graph--bounded (gethash "tool_use_id" payload) 128)))
+    (let* ((waits (or bp/agent-graph--tool-waits
+                      (setq-local bp/agent-graph--tool-waits
+                                  (make-hash-table :test 'equal))))
+           (seen (gethash call-id waits))
+           (start (equal event-name "PreToolUse"))
+           ;; Each call id is recorded at most once per direction; its entry
+           ;; goes when the second hook has been handled, in either order.
+           (record (pcase (list start seen)
+                     (`(t nil) (puthash call-id 'started waits) t)
+                     (`(nil nil) (puthash call-id 'ended waits) t)
+                     (`(nil started) (remhash call-id waits) t)
+                     (`(t ended) (remhash call-id waits) nil))))
+      (when record
+        (bp/agent-graph--control-record
+         (if start "wait_started" "wait_ended")
+         (append subject
+                 `((wait_id . ,call-id)
+                   (target . ((command . "emacs-agent") (operation . ,operation)))
+                   (evidence . "agent_hook"))))))))
+
+(defun bp/agent-graph-worker-hook
+    (buffer agent-type event-name agent-session-id &optional payload)
   "Record what a Claude or Codex agent's own hook in BUFFER proves.
 Its first hook of any AGENT-TYPE EVENT-NAME but SessionEnd is the evidence
 that the prepared child, or an adopted conversation, started; a SessionEnd
-after that, that it ended.  Turn events are not mapped: hooks arrive unordered,
-and replaying them as status would invent sequences that never happened.  A Pi
-agent's producer owns its own journal, so this records nothing for it."
+after that, that it ended.  A started agent's tool hooks, in the parsed
+PAYLOAD, also show when it waits on `emacs-agent'.  Turn events are not
+mapped: hooks arrive unordered, and replaying them as status would invent
+sequences that never happened.  A Pi agent's producer owns its own journal,
+so this records nothing for it."
   (condition-case failure
       (when (buffer-live-p buffer)
         (with-current-buffer buffer
@@ -785,7 +839,10 @@ agent's producer owns its own journal, so this records nothing for it."
                 (bp/agent-graph--control-record
                  "invocation_ended"
                  (append (bp/agent-graph--worker-child prepared)
-                         '((reason . "agent_session_end") (evidence . "agent_hook"))))))))))
+                         '((reason . "agent_session_end") (evidence . "agent_hook"))))))
+              (when bp/agent-graph--worker-started
+                (bp/agent-graph--tool-hook
+                 (bp/agent-graph--worker-child prepared) event-name payload))))))
     (error
      (bp/agent-graph--diagnose "Worker hook metadata failed: %s\n"
                                (error-message-string failure)))))

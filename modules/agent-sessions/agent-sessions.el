@@ -624,7 +624,7 @@ to the terminal that actually owns the event."
                                (current (plist-get existing :agent-session-id)))
                            (and sid current (not (equal sid current)))))))
     (when (and (buffer-live-p buf) (not stale-end))
-      (bp/agent-graph-worker-hook buf agent-type event-name agent-session-id)
+      (bp/agent-graph-worker-hook buf agent-type event-name agent-session-id payload)
       (let* ((info (bp/agent-session--repo-info (buffer-local-value 'default-directory buf)))
              ;; Parentage, in priority order: what a previous event already
              ;; recorded; the marker a fresh `b'-branch left on the buffer; or,
