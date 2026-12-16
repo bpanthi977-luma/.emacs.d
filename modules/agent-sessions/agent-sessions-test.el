@@ -1256,6 +1256,11 @@ and stranger-sid."
            (cl-letf (((symbol-function 'bp/agent-session--repo-info)
                       (lambda (_) (list :worktree "wt"
                                         :worktree-path temporary-file-directory))))
+             ;; Terminals ask before killing a live process from a buffer-local
+             ;; query (ghostel's `ghostel--kill-buffer-query'); close must not.
+             (with-current-buffer worker
+               (add-hook 'kill-buffer-query-functions
+                         (lambda () (error "Close asked before killing")) nil t))
              (pcase-dolist (`(,buf ,id ,sid) (list (list parent "1-1" "parent-sid")
                                                    (list worker "1-2" "worker-sid")
                                                    (list stranger "1-3" "stranger-sid")))
@@ -1275,8 +1280,9 @@ and stranger-sid."
              ,@body)
          (dolist (buf (list parent worker stranger))
            (when (buffer-live-p buf)
-             (let ((kill-buffer-query-functions nil))
-               (kill-buffer buf))))))))
+             (with-current-buffer buf
+               (let ((kill-buffer-query-functions nil))
+                 (kill-buffer buf)))))))))
 
 (ert-deftest bp/agent-orchestration-close-is-only-for-the-coordinator ()
   (bp/agent-orchestration-test--with-worker

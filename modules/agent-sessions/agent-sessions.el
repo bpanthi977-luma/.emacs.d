@@ -8577,9 +8577,13 @@ string to print; failures start with something other than \"Closed\"."
                           ORDER BY id DESC LIMIT 1)"
            (list (bp/agent-sessions--now) worker-id)))
         ;; A plain `kill-buffer' like `k', minus the running-process prompt:
-        ;; the caller is an agent, and nobody is there to answer it.
-        (let ((kill-buffer-query-functions nil))
-          (kill-buffer buf))
+        ;; the caller is an agent, and nobody is there to answer it.  Bound
+        ;; with BUF current, because terminals (ghostel's
+        ;; `ghostel--kill-buffer-query') add their prompt to a buffer-local
+        ;; value that a binding made in the caller's buffer never reaches.
+        (with-current-buffer buf
+          (let ((kill-buffer-query-functions nil))
+            (kill-buffer buf)))
         (bp/agent-orchestration--closed-reload)
         (bp/agent-sessions--refresh-if-visible)
         (if sid
