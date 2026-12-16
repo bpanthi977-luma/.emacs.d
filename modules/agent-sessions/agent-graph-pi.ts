@@ -1,8 +1,9 @@
 /**
  * Durable per-invocation agent tracing.
  *
- * The outbox works without a collector or a running Emacs.  Publishing is an
- * optimization; the collector must also scan this file itself.  Failures are
+ * Each invocation appends to its own outbox journal, and that file is the
+ * whole record: the graph viewer reads it directly, so recording needs no
+ * running viewer, collector or Emacs.  Failures are
  * deliberately invisible to the model and never become extension diagnostics
  * in the conversation.
  */
@@ -38,7 +39,6 @@ export interface ChildTrace {
 interface JournalOptions {
   identity: GraphIdentity;
   rootDir?: string;
-  publish?: boolean;
 }
 
 function nonEmpty(value: unknown): string | null {
@@ -57,15 +57,6 @@ function safeFileName(id: string): string {
   }
   return id;
 }
-function atomicJson(file: string, value: unknown, mode = 0o600): void {
-  const temporary = `${file}.${process.pid}.${randomUUID()}.tmp`;
-  try {
-    fs.writeFileSync(temporary, JSON.stringify(value, null, 2) + "\n", { mode });
-    fs.renameSync(temporary, file);
-  } finally {
-    try { fs.unlinkSync(temporary); } catch { /* Already renamed. */ }
-  }
-}
 export function processIdentity(pid = process.pid): Record<string, unknown> {
   const answer: Record<string, unknown> = { pid, hostname: os.hostname() };
   try {
@@ -83,25 +74,15 @@ export class GraphJournal {
   readonly identity: GraphIdentity;
   readonly directory: string;
   readonly eventsFile: string;
-  readonly ackFile: string;
-  readonly endpointFile: string;
   private sequence = 0;
-  private sending = false;
-  private pumpRequested = false;
-  private timer: ReturnType<typeof setTimeout> | null = null;
-  private publishEnabled: boolean;
-  private publishError: string | null = null;
 
   constructor(options: JournalOptions) {
     this.identity = options.identity;
-    this.publishEnabled = options.publish !== false;
     this.directory = path.join(options.rootDir || outboxRoot(),
       safeFileName(options.identity.agent_instance_id));
     fs.mkdirSync(this.directory, { recursive: true, mode: 0o700 });
     try { fs.chmodSync(this.directory, 0o700); } catch { /* Best effort. */ }
     this.eventsFile = path.join(this.directory, "events.jsonl");
-    this.ackFile = path.join(this.directory, "ack.json");
-    this.endpointFile = path.join(this.directory, "endpoint.json");
     if (!fs.existsSync(this.eventsFile)) {
       fs.writeFileSync(this.eventsFile, "", { mode: 0o600, flag: "wx" });
     }
@@ -113,7 +94,7 @@ export class GraphJournal {
         if (Number.isInteger(event.source_seq) && event.source_seq > this.sequence) {
           this.sequence = event.source_seq;
         }
-      } catch { /* Leave a retained incomplete tail for the collector. */ }
+      } catch { /* Leave an incomplete tail for the reader to retry. */ }
     }
     try { fs.chmodSync(this.eventsFile, 0o600); } catch { /* Best effort. */ }
   }
@@ -136,112 +117,11 @@ export class GraphJournal {
         fs.writeSync(fd, JSON.stringify(event) + "\n");
         if (durable) fs.fsyncSync(fd);
       } finally { fs.closeSync(fd); }
-      this.schedulePump(0);
       return event;
     } catch {
       // A telemetry disk failure is not an agent turn failure. The caller can
       // still choose to require a non-null result before a child launch.
       return null;
-    }
-  }
-
-  endpoint(): { url: string; token: string } | null {
-    try {
-      const transportPath = nonEmpty(process.env.AGENT_GRAPH_TRANSPORT) ||
-        path.join(os.homedir(), ".pi", "agent", "graph-transport.json");
-      const data = JSON.parse(fs.readFileSync(transportPath, "utf8"));
-      if (typeof data.url !== "string" || typeof data.token !== "string") return null;
-      return { url: data.url, token: data.token };
-    } catch { return null; }
-  }
-
-  schedulePump(delay = 0): void {
-    if (!this.publishEnabled) return;
-    if (this.sending && delay === 0) {
-      // Do not replace an in-flight request: schedule one immediate drain of
-      // its retained tail as soon as the current sequence batch is durable.
-      this.pumpRequested = true;
-      return;
-    }
-    if (this.timer) clearTimeout(this.timer);
-    this.timer = setTimeout(() => {
-      this.timer = null;
-      void this.pump().catch(() => {});
-    }, delay);
-    this.timer.unref();
-    if (delay === 0 && !this.sending) {
-      // Do not rely solely on a timer: the last event may be session_shutdown.
-      // The POST is awaited, so collection after this turn's last event remains
-      // prompt without the harness awaiting a network loop.
-      void this.pump().catch(() => {});
-    }
-  }
-
-  private async pump(): Promise<void> {
-    if (this.sending || !this.publishEnabled) return;
-    const endpoint = this.endpoint();
-    if (!endpoint) return;
-    this.sending = true;
-    try {
-      let acknowledged = 0;
-      try {
-        const value = JSON.parse(fs.readFileSync(this.ackFile, "utf8"));
-        if (Number.isInteger(value.up_to_seq) && value.up_to_seq >= 0) {
-          acknowledged = value.up_to_seq;
-        }
-      } catch { /* A missing checkpoint is valid. */ }
-      const events: GraphEvent[] = [];
-      // The common parser copes with a torn final line. Such a line is held;
-      // rewriting/repairing history is never the sender's responsibility.
-      for (const line of fs.readFileSync(this.eventsFile, "utf8").split("\n")) {
-        if (!line.trim()) continue;
-        try {
-          const event = JSON.parse(line);
-          if (event.agent_instance_id === this.identity.agent_instance_id &&
-              Number.isInteger(event.source_seq) && event.source_seq > acknowledged) {
-            events.push(event);
-          }
-        } catch { /* Preserve the complete record for collector-side diagnostics. */ }
-      }
-      for (let start = 0; start < events.length; start += 100) {
-        const batch = events.slice(start, start + 100);
-        const controller = new AbortController();
-        const timer = setTimeout(() => controller.abort(), 2000);
-        let response: Response;
-        try {
-          response = await fetch(endpoint.url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json", "X-Agent-Graph-Token": endpoint.token },
-            body: JSON.stringify({ schema_version: GRAPH_SCHEMA_VERSION, events: batch }),
-            signal: controller.signal,
-          });
-          if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        } finally { clearTimeout(timer); }
-        const responseData = await response.json().catch(() => ({}));
-        const finalSequence = batch[batch.length - 1].source_seq;
-        const remotePrefix = responseData.acknowledgements?.[this.identity.agent_instance_id];
-        const remote = Number.isSafeInteger(responseData.up_to_seq) ? responseData.up_to_seq : remotePrefix;
-        const next = Number.isSafeInteger(remote) ? Math.min(finalSequence, remote) : finalSequence;
-        // Partial batches can contain sequences after a missing durable prefix.
-        // Do not acknowledge a higher sequence than the collector can prove.
-        if (next <= acknowledged) break;
-        acknowledged = next;
-        // Atomic replacement means a reader never observes a half-written ack.
-        atomicJson(this.ackFile, { up_to_seq: acknowledged, acknowledged_at: new Date().toISOString() });
-      }
-    } catch (error) {
-      // Non-model diagnostics only; errors never become a UI notification or
-      // conversation message. They are inspectable by producer tests/support.
-      this.publishError = error instanceof Error ? (error.stack || error.message) : String(error);
-      // A failure leaves the next event unacknowledged. Retry with a single
-      // timer so no pending N² retry loop accumulates when all agents are down.
-      this.schedulePump(2000);
-    } finally {
-      this.sending = false;
-      if (this.pumpRequested) {
-        this.pumpRequested = false;
-        void this.pump().catch(() => {});
-      }
     }
   }
 }
