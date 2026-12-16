@@ -372,3 +372,35 @@ test("materializing writes only the agents and edges whose state changed", t=>{
   assert.notEqual(after["child-1"],before["child-1"],"a changed agent's row is rewritten");
   assert.equal(JSON.parse(record.db.prepare("SELECT current_state_json AS s FROM agent_instances WHERE agent_instance_id='child-1'").get().s).status,"running");
 });
+
+test("only events that change what the page draws are marked as changes", t=>{
+  const {record}=store(t);
+  const events=[started("parent",0),
+    event("parent",2,"heartbeat",1000),
+    event("parent",3,"turn_started",2000),
+    event("parent",4,"tool_started",3000),
+    event("parent",5,"turn_started",4000), // already running
+    event("parent",6,"turn_ended",5000),
+    event("parent",7,"label",6000,{label:"renamed"}),
+    event("parent",8,"spawn_requested",7000,{child_instance_id:"kid",spawn_id:"s1",label:"Kid"}),
+    event("parent",9,"spawn_role",7500,{child_instance_id:"kid",spawn_id:"s1"}), // a child link, never drawn
+    event("parent",10,"spawn_attempted",8000,{spawn_id:"s1",terminal_id:"term"}),
+    event("parent",11,"invocation_ended",9000,{reason:"quit"})];
+  const marked=[0,2,5,6,7,10].map(i=>events[i].event_id);
+  assert.deepEqual(projectEvents(events,{reconcile:false,marks:true}).changes,marked);
+  assert.equal(projectEvents(events,{reconcile:false}).changes,undefined,"marking is asked for");
+
+  record.ingest(events);
+  assert.deepEqual(record.changes().map(entry=>entry.event.event_id),marked);
+  const time=offset=>new Date(Date.parse("2025-01-01T00:00:00Z")+offset).toISOString();
+  assert.deepEqual(record.changedEvents({start:time(2000),limit:2}).map(e=>e.kind),["turn_started","turn_ended"]);
+  assert.deepEqual(record.changedEvents({end:time(5000),tail:true,limit:1}).map(e=>e.kind),["turn_ended"]);
+  const timeline=record.timeline({bins:3});
+  assert.equal(timeline.total,events.length);
+  assert.equal(timeline.changes,marked.length);
+  assert.deepEqual(timeline.bins,[2,1,3]); // slices of 0–9 s: 0 2 | 5 | 6 7 9
+
+  // A later heartbeat changes the journal but not the changes.
+  record.ingest([event("parent",12,"heartbeat",10000)]);
+  assert.deepEqual(record.changes().map(entry=>entry.event.event_id),marked);
+});

@@ -328,6 +328,15 @@ test("the page's view, agent detail and timeline are drawn from the same journal
   const window = await request(harness, `/graph/timeline?bins=2&start=${encodeURIComponent(at(0))}&end=${encodeURIComponent(at(1))}`);
   assert.equal(window.body.bins.reduce((a, b) => a + b, 0), 2);
   assert.equal((await request(harness, "/graph/timeline?start=not-a-time")).status, 400);
+
+  // Playback and stepping read the graph-changing events alone.
+  const changes = await request(harness, "/graph/events?changes=1");
+  assert.equal(changes.status, 200);
+  assert.equal(changes.body.events.length, timeline.body.changes);
+  assert.ok(changes.body.events.every((event) => full.events.some((each) => each.id === event.event_id)));
+  const newest = await request(harness, "/graph/events?changes=1&tail=1&limit=1");
+  assert.deepEqual(newest.body.events, changes.body.events.slice(-1));
+  assert.equal((await request(harness, "/graph/events?changes=1&kind=heartbeat")).status, 400);
 });
 
 test("event journal queries support time windows and filters and reject invalid times", async (t) => {

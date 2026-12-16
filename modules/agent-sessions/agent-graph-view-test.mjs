@@ -540,6 +540,9 @@ function familyFixture() {
     events.push(graphEvent(id, 2, "turn_started", at(2 * i + 1)));
   }
   for (let i = 1; i <= 5; i++) events.push(graphEvent(`worker-${i}`, 3, "invocation_ended", at(20 + i), { reason: "quit" }));
+  // Between the last two changes, events that change nothing drawn:
+  // stepping and playback pass over them.
+  events.push(graphEvent("worker-6", 3, "heartbeat", at(24.5)), graphEvent("worker-6", 4, "tool_started", at(24.7)));
   return { events, at };
 }
 
@@ -600,7 +603,7 @@ test("real Chrome folds finished siblings into a group and plays the journal bac
   await devtools.evaluate(`document.getElementById('step-back').click()`);
   await devtools.waitFor(`document.getElementById('timestamp').dataset.at === ${JSON.stringify(journal.at(25))}`, "the newest event");
   await devtools.evaluate(`document.getElementById('step-back').click()`);
-  await devtools.waitFor(`document.getElementById('timestamp').dataset.at === ${JSON.stringify(journal.at(24))}`, "the event before it");
+  await devtools.waitFor(`document.getElementById('timestamp').dataset.at === ${JSON.stringify(journal.at(24))}`, "the change before it, past a heartbeat and a tool call");
   await devtools.waitFor(`document.querySelectorAll('#graph-svg .agent-node[data-agent]').length === 3`, "worker-5 still running then");
 
   // Jumping to a moment replays the graph there.
