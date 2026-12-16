@@ -22,7 +22,8 @@ code says *what* it does; this file records *why*, so the intent survives edits.
 - `orchestration/` — notes on how *Orca* (the app) does the same thing; read
   before redesigning this, not as a description of what is here.
 - `agent-graph*` — the agent graph (see "Agent graph"): `agent-graph-pi.ts`
-  is the Pi producer, `agent-graph.mjs` the store and replay,
+  is the Pi producer (Claude and Codex are observed from their hooks in
+  `agent-graph.el`), `agent-graph.mjs` the store and replay,
   `agent-graph-server.mjs` the loopback collector, `graph-view/` the
   page (HTML, JS, CSS), and `agent-graph.el` the collector lifecycle plus Emacs's own
   control-plane journal.
@@ -1255,12 +1256,36 @@ instead would give one file two writers and collide on `source_seq`.
 **A parent is a fact only with evidence.** `emacs-agent spawn` passes the
 caller's `AGENT_GRAPH_INSTANCE_ID` as the parent, and Emacs accepts it only
 if a start record proves that instance runs in the calling terminal, either in
-its own journal or in this Emacs's control journal. With no such proof, which
-covers a caller with no producer and Codex's shared daemon whose environment
-belongs to another terminal, the child is a root. It gets at most a
-`child_inferred` edge, resolved from the calling terminal at replay time and
-labelled as inference. Ancestry is never guessed from process trees, and old
-history without lineage is left without it.
+its own journal or in this Emacs's control journal. A Claude or Codex
+conversation has no such id in its environment: Emacs gave it one at its
+first hook, and Codex's daemon environment belongs to another terminal
+anyway. For those, Emacs uses the conversation it observed in the calling
+terminal, and the same start-record check applies. With no proof, which
+covers a Pi with no producer and a conversation whose hook has not fired yet,
+the child is a root. It gets at most a `child_inferred` edge, resolved from
+the calling terminal at replay time and labelled as inference. Ancestry is
+never guessed from process trees, and old history without lineage is left
+without it.
+
+**Claude and Codex have no producer: Emacs reads their hooks instead.** A
+producer of their own would be a hook script, and hooks run as concurrent
+processes, so one journal would get many writers and its `source_seq`
+numbers would collide. The forwarders already send every event to Emacs, so
+the control journal records what those hooks prove. A `PreToolUse`/
+`PostToolUse` Bash call to `emacs-agent wait` or `send-and-wait`, matched
+with the Pi producer's pattern, becomes a supervision edge keyed by the tool
+call id. Hooks arrive unordered, so a start handled after its end is dropped
+rather than reopening the wait. A native subagent (Claude's Agent tool,
+Codex's spawn_agent) names itself in `agent_id` on every hook it fires. The
+first such hook records the spawn and the start, and Claude's
+`SubagentStop` ends it. Codex reports neither start nor stop, so its
+subagent appears at its first tool call. A subagent still open when its
+conversation ends, is replaced or loses its terminal becomes
+`invocation_unknown`. A subagent node carries no terminal or session id,
+because replay maps both to whoever claims them, and they belong to the
+conversation. Turns are still not replayed from hooks, for the ordering
+reason above. Agents running outside an Emacs terminal are not seen: the
+forwarders send nothing without `EMACS_AGENT_SESSION_ID`.
 
 **Endings are what was observed, never assumed.** `invocation_ended` comes
 from the agent's own shutdown, a Claude `SessionEnd` hook or a terminal kill
