@@ -1580,6 +1580,27 @@ order (e.g. for buffers with no creation stamp)."
        visited_at INTEGER,
        PRIMARY KEY (owner_kind, owner_key, url))"
 
+    ;; Workflows agents share with `emacs-share workflow': an append-only log
+    ;; per session, keyed by the same durable identity as shared files.  A
+    ;; `define' event carries the DOT content (a snapshot, never a path), a
+    ;; `state' event the step entered and its comment, and `close'/`dismiss'
+    ;; the workflow's end and its removal from the dashboard.  Everything the
+    ;; dashboard and the graph buffer show is folded from these rows.
+    "CREATE TABLE IF NOT EXISTS workflow_events (
+       id          INTEGER PRIMARY KEY AUTOINCREMENT,
+       owner_kind  TEXT    NOT NULL,
+       owner_key   TEXT    NOT NULL,
+       name        TEXT    NOT NULL,
+       event       TEXT    NOT NULL,
+       content     TEXT,
+       description TEXT,
+       state       TEXT,
+       comment     TEXT,
+       at          INTEGER NOT NULL)"
+
+    "CREATE INDEX IF NOT EXISTS workflow_events_owner
+       ON workflow_events (owner_kind, owner_key, name, id)"
+
     ;; Locks are taken and released by `bin/emacs-lock' talking to this file
     ;; with sqlite3 directly, never through Emacs; Emacs only owns the schema
     ;; and reads the rows.  A holder is a durable conversation key, so a held
@@ -3278,6 +3299,404 @@ string for `emacs-share link'."
       (bp/agent-sessions--share-link session kind url label)
       (bp/agent-sessions--refresh-if-visible)
       (format "Linked %s: %s" kind url)))))
+
+;;; Workflows ---------------------------------------------------------------
+;; A workflow is a plan an agent shares as a Graphviz DOT graph, plus where the
+;; agent is in it.  All of it is one append-only event log per session, so the
+;; current step, the visit counts and the history the graph buffer steps
+;; through are derived from the same rows and cannot disagree.
+
+(defvar bp/agent-workflows--events nil
+  "Workflow events by durable owner key, or nil before they are loaded.
+A hash from (KIND KEY) to that owner's events, oldest first.  Each event is a
+plist (:id :name :event :content :description :state :comment :at).")
+
+(defun bp/agent-workflows--events-table ()
+  "Return the workflow event table, loading it from the database once."
+  (or bp/agent-workflows--events
+      (setq bp/agent-workflows--events
+            (let ((table (make-hash-table :test 'equal)))
+              (pcase-dolist (`(,id ,kind ,key ,name ,event ,content
+                                   ,description ,state ,comment ,at)
+                             (sqlite-select
+                              (bp/agent-sessions--db)
+                              "SELECT id, owner_kind, owner_key, name, event,
+                                      content, description, state, comment, at
+                                 FROM workflow_events ORDER BY id"))
+                (push (list :id id :name name :event event :content content
+                            :description description :state state
+                            :comment comment :at at)
+                      (gethash (list kind key) table)))
+              (maphash (lambda (key events) (puthash key (nreverse events) table))
+                       table)
+              table))))
+
+(defun bp/agent-workflows--events-for (keys &optional name)
+  "Events stored under any of KEYS, oldest first; only NAME's when given.
+KEYS are a session's identities, most durable first, as
+`bp/agent-sessions--session-note-keys' returns them."
+  (let ((table (bp/agent-workflows--events-table))
+        events)
+    (dolist (key keys)
+      (setq events (append events (copy-sequence (gethash key table)))))
+    (when name
+      (setq events (seq-filter (lambda (event)
+                                 (equal (plist-get event :name) name))
+                               events)))
+    (sort events (lambda (a b) (< (plist-get a :id) (plist-get b :id))))))
+
+(defun bp/agent-workflows--collapse (keys)
+  "Move workflow events stored under the less durable KEYS onto (car KEYS)."
+  (let ((table (bp/agent-workflows--events-table))
+        moved)
+    (dolist (key (cdr keys))
+      (when (gethash key table)
+        (sqlite-execute (bp/agent-sessions--db)
+                        "UPDATE workflow_events SET owner_kind = ?, owner_key = ?
+                          WHERE owner_kind = ? AND owner_key = ?"
+                        (append (car keys) key))
+        (setq moved t)))
+    (when moved
+      (setq bp/agent-workflows--events nil))))
+
+(defun bp/agent-workflows--append (keys name event &rest props)
+  "Record EVENT for workflow NAME under the first of KEYS.
+PROPS may carry :content, :description, :state and :comment."
+  (bp/agent-workflows--collapse keys)
+  (sqlite-execute
+   (bp/agent-sessions--db)
+   "INSERT INTO workflow_events
+      (owner_kind, owner_key, name, event, content, description, state,
+       comment, at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+   (append (car keys)
+           (list name event
+                 (plist-get props :content)
+                 (plist-get props :description)
+                 (plist-get props :state)
+                 (plist-get props :comment)
+                 (bp/agent-sessions--now))))
+  (setq bp/agent-workflows--events nil))
+
+(defun bp/agent-workflows--fold (name events)
+  "Summarize the EVENTS of workflow NAME, oldest first, as a plist.
+:status is `open', `closed' (closed but still listed) or `dismissed' (closed
+and removed with `k').  Sharing or entering a step reopens a workflow, and
+visit counts run over its whole history, so a reopened workflow keeps them."
+  (let ((visits (make-hash-table :test 'equal))
+        status content description state comment path)
+    (dolist (event events)
+      (pcase (plist-get event :event)
+        ("define"
+         (setq status 'open
+               content (plist-get event :content)
+               description (or (plist-get event :description) description)))
+        ("state"
+         (setq status 'open
+               state (plist-get event :state)
+               comment (plist-get event :comment))
+         (puthash state (1+ (gethash state visits 0)) visits)
+         (push state path))
+        ("close"
+         (setq status 'closed
+               comment (or (plist-get event :comment) comment)))
+        ("dismiss"
+         (setq status 'dismissed))))
+    (list :name name :status status :content content
+          :description description :state state :comment comment
+          :visits visits :path (nreverse path))))
+
+(defun bp/agent-workflows--session-workflows (keys)
+  "Every workflow stored under KEYS, folded, in order of first share."
+  (let (groups)
+    (dolist (event (bp/agent-workflows--events-for keys))
+      (let ((group (assoc (plist-get event :name) groups)))
+        (if group
+            (push event (cdr group))
+          (push (list (plist-get event :name) event) groups))))
+    (mapcar (lambda (group)
+              (bp/agent-workflows--fold (car group) (reverse (cdr group))))
+            (nreverse groups))))
+
+(defun bp/agent-workflows--find (keys name)
+  "The folded workflow NAME stored under KEYS, or nil if never shared."
+  (let ((events (bp/agent-workflows--events-for keys name)))
+    (and events (bp/agent-workflows--fold name events))))
+
+;;;; DOT
+
+(defun bp/agent-workflows--dot-tokens (text)
+  "Split DOT TEXT into tokens, each (TYPE VALUE START END).
+TYPE is `id' for a bare identifier or numeral, `string' for a quoted or HTML
+string (VALUE unquoted), or `punct' for one of { } [ ] ; , = : -> --."
+  (let ((pos 0) (len (length text)) tokens)
+    (while (< pos len)
+      (let ((char (aref text pos))
+            (next (and (< (1+ pos) len) (aref text (1+ pos)))))
+        (cond
+         ((memq char '(?\s ?\t ?\n ?\r ?\f)) (setq pos (1+ pos)))
+         ((or (and (eq char ?/) (eq next ?/))
+              (and (eq char ?#) (or (= pos 0) (eq (aref text (1- pos)) ?\n))))
+          (setq pos (or (string-search "\n" text pos) len)))
+         ((and (eq char ?/) (eq next ?*))
+          (let ((end (string-search "*/" text (+ pos 2))))
+            (unless end (error "Unterminated /* comment"))
+            (setq pos (+ end 2))))
+         ((eq char ?\")
+          (let ((i (1+ pos)) chars)
+            (while (and (< i len) (not (eq (aref text i) ?\")))
+              (if (and (eq (aref text i) ?\\) (< (1+ i) len)
+                       (eq (aref text (1+ i)) ?\"))
+                  (progn (push ?\" chars) (setq i (+ i 2)))
+                (push (aref text i) chars)
+                (setq i (1+ i))))
+            (when (>= i len) (error "Unterminated string"))
+            (push (list 'string (concat (nreverse chars)) pos (1+ i)) tokens)
+            (setq pos (1+ i))))
+         ((eq char ?<)
+          (let ((depth 0) (i pos))
+            (while (progn
+                     (when (>= i len) (error "Unterminated <HTML> string"))
+                     (pcase (aref text i)
+                       (?< (setq depth (1+ depth)))
+                       (?> (setq depth (1- depth))))
+                     (setq i (1+ i))
+                     (> depth 0)))
+            (push (list 'string (substring text pos i) pos i) tokens)
+            (setq pos i)))
+         ((and (eq char ?-) (memq next '(?> ?-)))
+          (push (list 'punct (substring text pos (+ pos 2)) pos (+ pos 2))
+                tokens)
+          (setq pos (+ pos 2)))
+         ((memq char '(?{ ?} ?\[ ?\] ?\; ?, ?= ?:))
+          (push (list 'punct (string char) pos (1+ pos)) tokens)
+          (setq pos (1+ pos)))
+         ((and (string-match "[[:alpha:]_][[:alnum:]_]*\\|-?\\(?:\\.[0-9]+\\|[0-9]+\\(?:\\.[0-9]*\\)?\\)"
+                             text pos)
+               (= (match-beginning 0) pos))
+          (push (list 'id (match-string 0 text) pos (match-end 0)) tokens)
+          (setq pos (match-end 0)))
+         (t (error "Unexpected `%c' at char %d" char (1+ pos))))))
+    (nreverse tokens)))
+
+(defun bp/agent-workflows-parse-dot (text)
+  "Parse DOT TEXT into (:nodes IDS :edges PAIRS :directed BOOL :close POS).
+IDS are the node ids in order of first appearance, PAIRS are (FROM . TO) for
+every edge (both ways in an undirected graph), and POS is where the graph's
+closing brace is, which is where the graph buffer splices its highlighting
+in.  Attribute values are skipped: only the shape of the graph matters here.
+Signals an `error' naming the first thing that is not DOT."
+  (let ((toks (vconcat (bp/agent-workflows--dot-tokens text)))
+        (i 0)
+        nodes edges directed)
+    (cl-labels
+        ((peek (&optional ahead)
+           (let ((k (+ i (or ahead 0))))
+             (and (< k (length toks)) (aref toks k))))
+         (punctp (tok value)
+           (and tok (eq (car tok) 'punct) (equal (cadr tok) value)))
+         (keywordp (tok word)
+           (and tok (eq (car tok) 'id) (string-equal-ignore-case (cadr tok) word)))
+         (idp (tok) (and tok (memq (car tok) '(id string))))
+         (fail (what)
+           (let ((tok (peek)))
+             (error "%s at %s" what
+                    (if tok
+                        (format "`%s' (char %d)" (cadr tok) (1+ (nth 2 tok)))
+                      "the end"))))
+         (advance () (prog1 (peek) (setq i (1+ i))))
+         (expect (value)
+           (if (punctp (peek) value) (advance) (fail (format "Expected `%s'" value))))
+         (skip-attributes ()
+           (while (punctp (peek) "[")
+             (advance)
+             (while (not (punctp (peek) "]"))
+               (unless (peek) (fail "Unterminated attribute list"))
+               (advance))
+             (advance)))
+         (node-id ()
+           (let ((id (cadr (advance))))
+             (unless (member id nodes) (push id nodes))
+             ;; A port (`node:port' or `node:port:compass') names the node.
+             (while (punctp (peek) ":")
+               (advance)
+               (unless (idp (peek)) (fail "Expected a port"))
+               (advance))
+             id))
+         (endpoint ()
+           (cond ((or (keywordp (peek) "subgraph") (punctp (peek) "{"))
+                  (subgraph))
+                 ((idp (peek)) (list (node-id)))
+                 (t (fail "Expected a node"))))
+         (subgraph ()
+           (when (keywordp (peek) "subgraph")
+             (advance)
+             (when (idp (peek)) (advance)))
+           (expect "{")
+           (prog1 (statements) (expect "}")))
+         (statements ()
+           (let (mentioned)
+             (while (and (peek) (not (punctp (peek) "}")))
+               (setq mentioned (append mentioned (statement)))
+               (while (punctp (peek) ";") (advance)))
+             mentioned))
+         (statement ()
+           (cond
+            ((and (or (keywordp (peek) "graph") (keywordp (peek) "node")
+                      (keywordp (peek) "edge"))
+                  (punctp (peek 1) "["))
+             (advance)
+             (skip-attributes)
+             nil)
+            ((and (idp (peek)) (punctp (peek 1) "="))
+             (advance) (advance)
+             (unless (idp (peek)) (fail "Expected a value"))
+             (advance)
+             nil)
+            (t
+             (let* ((left (endpoint)) (mentioned left))
+               (while (or (punctp (peek) "->") (punctp (peek) "--"))
+                 (let ((both (equal (cadr (advance)) "--"))
+                       (right (endpoint)))
+                   (dolist (from left)
+                     (dolist (to right)
+                       (push (cons from to) edges)
+                       (when both (push (cons to from) edges))))
+                   (setq mentioned (append mentioned right)
+                         left right)))
+               (skip-attributes)
+               mentioned)))))
+      (when (keywordp (peek) "strict") (advance))
+      (cond ((keywordp (peek) "digraph") (setq directed t))
+            ((keywordp (peek) "graph"))
+            (t (fail "Expected `digraph'")))
+      (advance)
+      (when (idp (peek)) (advance))
+      (expect "{")
+      (statements)
+      (let ((close (nth 2 (expect "}"))))
+        (when (peek) (fail "Unexpected text after the graph"))
+        (list :nodes (nreverse nodes) :edges (nreverse edges)
+              :directed directed :close close)))))
+
+(defun bp/agent-workflows--parse (content)
+  "Parse CONTENT with `bp/agent-workflows-parse-dot', or return its error string."
+  (condition-case err
+      (bp/agent-workflows-parse-dot content)
+    (error (error-message-string err))))
+
+;;;; Agent entry points (`emacs-share workflow')
+
+(defun bp/agent-workflows--no-session (terminal-id agent-session-id)
+  "The reply for a share whose TERMINAL-ID and AGENT-SESSION-ID name no session."
+  (if (and agent-session-id (not (string-empty-p agent-session-id)))
+      (format "No Emacs agent session registered for agent id %s"
+              agent-session-id)
+    (format "No Emacs terminal registered for session id %s" terminal-id)))
+
+(defun bp/agent-workflows--nonempty (string)
+  "STRING, or nil when it is nil or empty."
+  (and string (not (string-empty-p string)) string))
+
+(defun bp/agent-workflows--changed (keys name)
+  "Show a change to workflow NAME under KEYS wherever it is displayed."
+  (bp/agent-sessions--refresh-if-visible)
+  (bp/agent-workflows--refresh-buffers keys name))
+
+;;;###autoload
+(defun bp/agent-sessions-share-workflow (session-id name file &optional
+                                                   description agent-session-id)
+  "Share the DOT graph in FILE as workflow NAME of the session in SESSION-ID.
+Sharing an existing NAME replaces its graph and reopens it if it was closed;
+its history and visit counts carry on.  The content is stored, not the path,
+so FILE may be a temporary file.  DESCRIPTION, when non-empty, replaces the
+workflow's description.  SESSION-ID and AGENT-SESSION-ID resolve as in
+`bp/agent-sessions-share-link'.  Returns a printable status string."
+  (let ((session (bp/agent-sessions--session-for-share
+                  session-id agent-session-id))
+        (name (bp/agent-workflows--nonempty name)))
+    (cond
+     ((null session)
+      (bp/agent-workflows--no-session session-id agent-session-id))
+     ((null name) "A workflow needs a name (--name)")
+     ((not (file-readable-p file)) (format "Cannot read %s" file))
+     (t
+      (let* ((content (with-temp-buffer
+                        (let ((coding-system-for-read 'utf-8))
+                          (insert-file-contents file))
+                        (buffer-string)))
+             (graph (bp/agent-workflows--parse content))
+             (keys (bp/agent-sessions--session-note-keys session)))
+        (cond
+         ((stringp graph) (format "Not a DOT graph: %s" graph))
+         ((null (plist-get graph :nodes)) "The graph has no nodes")
+         (t
+          (bp/agent-workflows--append
+           keys name "define" :content content
+           :description (bp/agent-workflows--nonempty description))
+          (bp/agent-workflows--changed keys name)
+          (format "Shared workflow %s; steps: %s" name
+                  (string-join (plist-get graph :nodes) ", ")))))))))
+
+;;;###autoload
+(defun bp/agent-sessions-workflow-state (session-id name state &optional
+                                                    comment agent-session-id)
+  "Record that the session in SESSION-ID entered STATE of workflow NAME.
+STATE must be a node of the workflow's current graph.  A step with no edge
+from the previous one is still recorded, and drawn dashed, so the graph shows
+where the agent left its plan.  Entering a step reopens a closed workflow.
+COMMENT, when non-empty, is attached to the transition."
+  (let ((session (bp/agent-sessions--session-for-share
+                  session-id agent-session-id)))
+    (if (null session)
+        (bp/agent-workflows--no-session session-id agent-session-id)
+      (let* ((keys (bp/agent-sessions--session-note-keys session))
+             (workflow (bp/agent-workflows--find keys name))
+             (graph (and workflow (bp/agent-workflows--parse
+                                   (plist-get workflow :content))))
+             (nodes (and (consp graph) (plist-get graph :nodes)))
+             (previous (and workflow (plist-get workflow :state))))
+        (cond
+         ((null workflow)
+          (format "No workflow named `%s' in this session; share it first" name))
+         ((not (member state nodes))
+          (format "Unknown step `%s' in workflow %s; expected one of %s"
+                  state name (string-join nodes ", ")))
+         (t
+          (bp/agent-workflows--append
+           keys name "state" :state state
+           :comment (bp/agent-workflows--nonempty comment))
+          (bp/agent-workflows--changed keys name)
+          (concat (format "Workflow %s: %s" name state)
+                  (if (and previous (member previous nodes)
+                           (not (member (cons previous state)
+                                        (plist-get graph :edges))))
+                      (format " (no edge %s -> %s; drawn dashed)"
+                              previous state)
+                    ""))))))))
+
+;;;###autoload
+(defun bp/agent-sessions-workflow-close (session-id name &optional
+                                                    comment agent-session-id)
+  "Close workflow NAME of the session in SESSION-ID, with optional COMMENT.
+A closed workflow leaves the session row's state column but keeps its line
+under the session until the user removes it with `k'."
+  (let ((session (bp/agent-sessions--session-for-share
+                  session-id agent-session-id)))
+    (if (null session)
+        (bp/agent-workflows--no-session session-id agent-session-id)
+      (let* ((keys (bp/agent-sessions--session-note-keys session))
+             (workflow (bp/agent-workflows--find keys name)))
+        (cond
+         ((null workflow)
+          (format "No workflow named `%s' in this session" name))
+         ((not (eq (plist-get workflow :status) 'open))
+          (format "Workflow %s is already closed" name))
+         (t
+          (bp/agent-workflows--append
+           keys name "close" :comment (bp/agent-workflows--nonempty comment))
+          (bp/agent-workflows--changed keys name)
+          (format "Closed workflow %s" name)))))))
 
 (defun bp/agent-sessions--file-at-point ()
   "Return (SESSION PATH FILE) for the shared-file row at point, or nil.
