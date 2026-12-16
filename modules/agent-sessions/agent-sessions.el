@@ -4622,34 +4622,124 @@ fetch for any URL that arrived while one was running."
 (defface bp/agent-session-workflow-closed '((t :inherit shadow))
   "Face for a closed workflow's line, kept until `k' removes it.")
 
-(defcustom bp/agent-sessions-workflow-path-length 6
-  "How many of a workflow's most recent steps its dashboard line shows."
+(defcustom bp/agent-sessions-workflow-transitions 5
+  "Most arrows a workflow's dashboard line shows.
+The `…' standing for steps left out counts as one."
   :type 'integer)
+
+(defvar bp/agent-workflows--parse-cache
+  (make-hash-table :test 'eq :weakness 'key)
+  "Parsed graphs by content string, so a dashboard render does not reparse.
+Keyed by the string object the event cache holds, so a reload of that cache
+drops the entries with it.")
+
+(defun bp/agent-workflows--graph (content)
+  "CONTENT parsed, or nil when it does not parse."
+  (let ((graph (or (gethash content bp/agent-workflows--parse-cache)
+                   (puthash content (bp/agent-workflows--parse content)
+                            bp/agent-workflows--parse-cache))))
+    (and (consp graph) graph)))
+
+(defun bp/agent-workflows--starts (graph)
+  "GRAPH's first steps: those no edge leads to, else its first node."
+  (let ((targets (mapcar #'cdr (plist-get graph :edges))))
+    (or (seq-remove (lambda (node) (member node targets))
+                    (plist-get graph :nodes))
+        (list (car (plist-get graph :nodes))))))
+
+(defun bp/agent-workflows--future (graph from limit)
+  "Up to LIMIT levels of the steps after the steps FROM in GRAPH.
+Level K holds every step K edges on, in the order the graph lists its edges.
+A loop keeps producing levels, so LIMIT is what ends one."
+  (let ((edges (plist-get graph :edges))
+        (level from)
+        levels)
+    (while (and level (< (length levels) limit))
+      (setq level (seq-uniq
+                   (mapcan (lambda (node)
+                             (mapcar #'cdr (seq-filter
+                                            (lambda (edge) (equal (car edge) node))
+                                            edges)))
+                           level)))
+      (when level (push level levels)))
+    (nreverse levels)))
+
+(defun bp/agent-workflows--level-text (level)
+  "LEVEL of future steps as text: `a', `[a|b]' or `[a|b|…]'."
+  (if (cdr level)
+      (format "[%s%s]" (string-join (seq-take level 2) "|")
+              (if (cddr level) "|…" ""))
+    (car level)))
+
+(defun bp/agent-workflows--line-pieces (workflow)
+  "WORKFLOW's steps for its dashboard line, as a list of (TEXT . KIND).
+KIND is `past', `current', `future' or `more' (the `…' for steps left out).
+At most `bp/agent-sessions-workflow-transitions' arrows join them.  The
+future gets them first, after up to two past steps for context; whatever it
+leaves goes to the past.  A closed workflow has no future to show."
+  (let* ((limit bp/agent-sessions-workflow-transitions)
+         (open (eq (plist-get workflow :status) 'open))
+         (path (plist-get workflow :path))
+         (current (car (last path)))
+         (past (butlast path))
+         (graph (and open (bp/agent-workflows--graph
+                           (plist-get workflow :content))))
+         ;; Not started: the plan from its first steps, which cost no arrow.
+         (lead (if current 0 1))
+         (future (and graph
+                      (if current
+                          (bp/agent-workflows--future graph (list current)
+                                                      (+ limit 2))
+                        (let ((starts (bp/agent-workflows--starts graph)))
+                          (cons starts (bp/agent-workflows--future
+                                        graph starts (+ limit 2)))))))
+         (past-wanted (min (length past) 2))
+         (future-room (+ lead (- limit past-wanted
+                                 (if (> (length past) past-wanted) 1 0))))
+         (future-shown (if (> (length future) future-room)
+                           (max 0 (1- future-room))
+                         (length future)))
+         (future-more (> (length future) future-shown))
+         (past-room (- limit (max 0 (- (+ future-shown (if future-more 1 0))
+                                       lead))))
+         (past-shown (if (> (length past) past-room)
+                         (max 0 (1- past-room))
+                       (length past))))
+    (append
+     (and (> (length past) past-shown) (list (cons "…" 'more)))
+     (mapcar (lambda (step) (cons step 'past)) (last past past-shown))
+     (and current
+          (list (cons (if open (format "[%s]" current) current) 'current)))
+     (mapcar (lambda (level)
+               (cons (bp/agent-workflows--level-text level) 'future))
+             (seq-take future future-shown))
+     (and future-more (list (cons "…" 'more))))))
 
 (defun bp/agent-sessions--workflow-line (workflow indent)
   "The dashboard line for folded WORKFLOW, indented by INDENT."
   (let* ((closed (eq (plist-get workflow :status) 'closed))
          (face (if closed 'bp/agent-session-workflow-closed
                  'bp/agent-session-workflow))
-         (path (plist-get workflow :path))
-         (shown (last path bp/agent-sessions-workflow-path-length))
+         (pieces (bp/agent-workflows--line-pieces workflow))
+         (arrow (propertize " → " 'font-lock-face face))
          (comment (plist-get workflow :comment)))
     (concat
      (propertize (concat indent (if closed "◇ " "◆ ")
                          (plist-get workflow :name) "  ")
                  'font-lock-face face)
-     (cond
-      ((null path) (propertize "not started" 'font-lock-face 'shadow))
-      (t (concat
-          (if (> (length path) (length shown))
-              (propertize "… → " 'font-lock-face face)
-            "")
-          (mapconcat (lambda (step) (propertize step 'font-lock-face face))
-                     (butlast shown) (propertize " → " 'font-lock-face face))
-          (if (cdr shown) (propertize " → " 'font-lock-face face) "")
-          (propertize (car (last shown)) 'font-lock-face
-                      (if closed face
-                        (list 'bold 'bp/agent-session-workflow-step))))))
+     (if (plist-get workflow :path) ""
+       (propertize (if pieces "not started: " "not started")
+                   'font-lock-face 'shadow))
+     (mapconcat
+      (pcase-lambda (`(,text . ,kind))
+        (propertize text 'font-lock-face
+                    (pcase kind
+                      ('current (if closed face
+                                  (list 'bold 'bp/agent-session-workflow-step)))
+                      ('future 'shadow)
+                      (_ face))))
+      pieces
+      arrow)
      (if closed (propertize "  (closed)" 'font-lock-face face) "")
      (if comment
          (propertize (concat "  — " (car (split-string comment "\n")))
