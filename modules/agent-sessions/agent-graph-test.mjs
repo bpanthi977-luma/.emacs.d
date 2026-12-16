@@ -343,3 +343,32 @@ test("control mail resolves terminal and session endpoints as evidence, not iden
   assert.equal(m2.from,"sender");assert.equal(m2.to_kind,"mailbox");
   assert.equal(graph.nodes["emacs-control-123-456"],undefined);
 });
+
+test("the in-memory journal follows late arrivals and rows changed behind its back", t=>{
+  const {record}=store(t);
+  record.ingest([started(),event("parent",2,"turn_started",4000)]);
+  assert.equal(record.query({at:"2025-01-01T00:00:03Z",reconcile:false}).nodes.parent.status,"idle");
+  // A late outbox brings an event older than one already replayed.
+  record.ingest([started("other",0),event("other",2,"turn_started",2000)]);
+  const late=record.query({at:"2025-01-01T00:00:03Z",reconcile:false});
+  assert.equal(late.nodes.other.status,"running");
+  assert.deepEqual(record.journal().entries.map(entry=>entry.at),[...record.journal().entries.map(entry=>entry.at)].sort());
+  // The same moment again is the remembered replay, until the journal changes.
+  assert.equal(record.query({at:"2025-01-01T00:00:03Z",reconcile:false}),late);
+  // A row removed by someone else is noticed, not replayed from memory.
+  record.db.prepare("DELETE FROM graph_events WHERE agent_instance_id='other'").run();
+  assert.equal(record.query({at:"2025-01-01T00:00:03Z",reconcile:false}).nodes.other,undefined);
+  assert.equal(record.journal().entries.length,2);
+});
+
+test("materializing writes only the agents and edges whose state changed", t=>{
+  const {record}=store(t);
+  record.ingest([started(),started("child-1",1000)]);
+  const stamp=()=>Object.fromEntries(record.db.prepare("SELECT agent_instance_id AS id,rowid FROM agent_instances").all().map(r=>[r.id,r.rowid]));
+  const before=stamp();
+  record.ingest([event("child-1",2,"turn_started",2000)]);
+  const after=stamp();
+  assert.equal(after.parent,before.parent,"an unchanged agent's row is left alone");
+  assert.notEqual(after["child-1"],before["child-1"],"a changed agent's row is rewritten");
+  assert.equal(JSON.parse(record.db.prepare("SELECT current_state_json AS s FROM agent_instances WHERE agent_instance_id='child-1'").get().s).status,"running");
+});
