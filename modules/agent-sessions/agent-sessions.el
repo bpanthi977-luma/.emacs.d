@@ -3910,7 +3910,13 @@ and shapes survive."
                             (format " color=%S penwidth=2.5"
                                     (plist-get colors :current))
                           "")
-                        (if (> count 1) (format " xlabel=\"×%d\"" count) ""))))
+                        ;; An xlabel takes the node's fontcolor, which on the
+                        ;; current step is chosen for its fill, not the page;
+                        ;; an HTML label carries the page's ink instead.
+                        (if (> count 1)
+                            (format " xlabel=<<font color=%S>×%d</font>>"
+                                    (plist-get colors :fg) count)
+                          ""))))
       (maphash (lambda (id count) (push (node id count) lines)) visits)
       (when (and current (not (gethash current visits)))
         (push (node current 1) lines)))

@@ -281,7 +281,8 @@ plan, code, test, done"
                 '(("code" . "plan")) bp/agent-workflow-test--colors)))
       (should (string-match-p
                (regexp-quote "\"code\" [style=filled fillcolor=\"#a45bad\" \
-fontcolor=\"#ffffff\" color=\"#a45bad\" penwidth=2.5 xlabel=\"×2\"]")
+fontcolor=\"#ffffff\" color=\"#a45bad\" penwidth=2.5 \
+xlabel=<<font color=\"#b2b2b2\">×2</font>>]")
                dot))
       (should (string-match-p
                (regexp-quote "\"plan\" [style=filled fillcolor=\"#44602e\" \
