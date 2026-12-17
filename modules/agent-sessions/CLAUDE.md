@@ -1273,7 +1273,12 @@ little more than a status, a time and some counts: 153k events keep about
 each running agent's recorded pid and process start time. A dead process,
 a pid that now belongs to another process, or 120 seconds without a sign
 of life changes how the live graph shows that agent, with the evidence in
-its details. The replayed past never includes it.
+its details. The replay itself never records it. The past cannot be
+probed, so a past moment is read against what came after it
+(`liveness::past`): an agent that never recorded its end would otherwise
+stay running or idle forever. It counts as there if it showed a sign of
+life later or its process is still running now; otherwise, once quiet
+for 120 seconds, it reads stale.
 
 **The layout is physics, not a chart.** The window runs the braindump
 page's d3-force model with its constants (`view/physics.rs`): spring links,
