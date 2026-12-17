@@ -444,6 +444,93 @@ with `bp/agent-sessions-states'.  `state --help' is help, not a state."
             (should (equal (list message) consumed))))
       (kill-buffer buffer))))
 
+(ert-deftest bp/agent-orchestration-polling-wait-keeps-mail-from-the-prompt ()
+  "Mail for a Claude blocked in `emacs-agent send-and-wait' goes to that wait.
+Queued into the prompt instead, it is consumed where the wait cannot see it,
+and the agent reads it only after the wait times out."
+  (let* ((id "terminal")
+         (buffer (generate-new-buffer " *claude-delivery-test*"))
+         (message (bp/agent-orchestration-test--message "answer" "reply"))
+         (session (list :status 'running :agent-type "claude" :buffer buffer))
+         (bp/agent-orchestration--mail (make-hash-table :test 'equal))
+         (bp/agent-orchestration--pollers (make-hash-table :test 'equal))
+         (bp/agent-orchestration--poller-timers (make-hash-table :test 'equal))
+         (now 1000.0)
+         queued timers)
+    (unwind-protect
+        (progn
+          (with-current-buffer buffer
+            (insert "────────────────\n❯\u00a0\n────────────────\n  Opus"))
+          (cl-letf (((symbol-function 'float-time) (lambda (&rest _) now))
+                    ((symbol-function 'run-at-time)
+                     (lambda (delay _ fn &rest args)
+                       (push (list delay fn args) timers)
+                       'timer))
+                    ((symbol-function 'bp/agent-sessions--session-for-id)
+                     (lambda (_) session))
+                    ((symbol-function 'bp/agent-orchestration--hydrate) #'ignore)
+                    ((symbol-function 'bp/agent-sessions--foreground-command)
+                     (lambda (_) "claude"))
+                    ((symbol-function 'bp/agent-orchestration--claude-queue)
+                     (lambda (_ messages) (setq queued messages) t))
+                    ((symbol-function 'bp/agent-graph-mail-delivered) #'ignore)
+                    ((symbol-function 'bp/agent-sessions--refresh-if-visible)
+                     #'ignore))
+            ;; The wait polls and finds nothing.
+            (should (string-prefix-p
+                     "messages: 0"
+                     (bp/agent-orchestration-check id t nil "3")))
+            ;; The reply arrives between two polls: it is held, not queued,
+            ;; and a retry is armed for when the wait would poll again.
+            (puthash id (list message) bp/agent-orchestration--mail)
+            (should-not (bp/agent-orchestration-deliver id))
+            (should-not queued)
+            (should (equal (list (list 5.0 #'bp/agent-orchestration--retry-delivery
+                                       (list id)))
+                           timers))
+            ;; The next poll returns it, and ends the hold.
+            (should (string-match-p "reply" (bp/agent-orchestration-check
+                                             id t nil "3")))
+            (should-not (bp/agent-orchestration--pending id))
+            (should-not (gethash id bp/agent-orchestration--pollers))))
+      (kill-buffer buffer))))
+
+(ert-deftest bp/agent-orchestration-mail-held-for-a-gone-wait-is-pushed ()
+  "A wait that stops polling, timed out or interrupted, holds nothing."
+  (let* ((id "terminal")
+         (buffer (generate-new-buffer " *claude-delivery-test*"))
+         (message (bp/agent-orchestration-test--message "answer" "reply"))
+         (session (list :status 'running :agent-type "claude" :buffer buffer))
+         (bp/agent-orchestration--mail (make-hash-table :test 'equal))
+         (bp/agent-orchestration--pollers (make-hash-table :test 'equal))
+         (bp/agent-orchestration--poller-timers (make-hash-table :test 'equal))
+         (now 1000.0)
+         queued)
+    (unwind-protect
+        (progn
+          (with-current-buffer buffer
+            (insert "────────────────\n❯\u00a0\n────────────────\n  Opus"))
+          (cl-letf (((symbol-function 'float-time) (lambda (&rest _) now))
+                    ((symbol-function 'run-at-time) (lambda (&rest _) 'timer))
+                    ((symbol-function 'bp/agent-sessions--session-for-id)
+                     (lambda (_) session))
+                    ((symbol-function 'bp/agent-orchestration--hydrate) #'ignore)
+                    ((symbol-function 'bp/agent-sessions--foreground-command)
+                     (lambda (_) "claude"))
+                    ((symbol-function 'bp/agent-orchestration--claude-queue)
+                     (lambda (_ messages) (setq queued messages) t))
+                    ((symbol-function 'bp/agent-graph-mail-delivered) #'ignore)
+                    ((symbol-function 'bp/agent-sessions--refresh-if-visible)
+                     #'ignore))
+            (bp/agent-orchestration-check id t nil "3")
+            (puthash id (list message) bp/agent-orchestration--mail)
+            (should-not (bp/agent-orchestration-deliver id))
+            ;; The retry fires after the wait's next poll was due.
+            (setq now 1005.0)
+            (should (eq 'queued (bp/agent-orchestration--retry-delivery id)))
+            (should (equal (list message) queued))))
+      (kill-buffer buffer))))
+
 (ert-deftest bp/agent-orchestration-actionable-mail-queues-after-retained-claude-prompt ()
   (let* ((id "terminal")
          (buffer (generate-new-buffer " *claude-delivery-test*"))
