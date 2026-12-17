@@ -7,7 +7,7 @@
 #   emacs-share state STATE|--clear
 #   emacs-share workflow --name NAME [--file FILE] [--description TEXT]
 #   emacs-share workflow --name NAME --state STEP [--comment TEXT]
-#   emacs-share workflow --name NAME --close [--comment TEXT]
+#   emacs-share workflow --name NAME --close [--state STEP] [--comment TEXT]
 #
 # `emacs-share-file' is a compatibility symlink to this command.  When invoked
 # under that name it keeps accepting the original FILE [DESCRIPTION] syntax.
@@ -25,7 +25,7 @@ usage() {
     echo "       emacs-share state STATE|--clear"
     echo "       emacs-share workflow --name NAME [--file FILE] [--description TEXT]"
     echo "       emacs-share workflow --name NAME --state STEP [--comment TEXT]"
-    echo "       emacs-share workflow --name NAME --close [--comment TEXT]"
+    echo "       emacs-share workflow --name NAME --close [--state STEP] [--comment TEXT]"
   fi
 }
 
@@ -80,9 +80,12 @@ Works only inside an Emacs agent session terminal.
       state.  A step with no edge from the previous one is still recorded,
       and drawn dashed.  The comment says why, if that is worth saying.
 
-  workflow --name NAME --close [--comment TEXT]
+  workflow --name NAME --close [--state STEP] [--comment TEXT]
       Close the workflow when it is done or abandoned.  It leaves the state
       column; its line stays under the session until the human removes it.
+      With --state, enter STEP first, so the last step and the close are one
+      command; an unknown STEP records nothing.  The comment goes with the
+      close.
 
 Examples:
   emacs-share file plan.md "Plan for review"
@@ -92,7 +95,7 @@ Examples:
   echo 'digraph { plan -> code -> test; test -> code [label="fails"] }' |
     emacs-share workflow --name fix
   emacs-share workflow --name fix --state test --comment "2 failures left"
-  emacs-share workflow --name fix --close
+  emacs-share workflow --name fix --close --state done --comment "all green"
 EOF
 }
 
@@ -233,8 +236,8 @@ case "$mode" in
     [ -n "$name" ] || die "workflow needs --name"
 
     if [ -n "$close" ]; then
-      [ -z "$step$file$description" ] ||
-        die "--close takes only --name and --comment"
+      [ -z "$file$description" ] ||
+        die "--close takes only --name, --state and --comment"
       action=close
     elif [ -n "$step" ]; then
       [ -z "$file$description" ] ||
@@ -265,7 +268,7 @@ case "$mode" in
     case "$action" in
       define) form="(bp/agent-sessions-share-workflow \"$session\" \"$(esc "$name")\" \"$(esc "$file")\" \"$(esc "$description")\" \"$agent\")" ;;
       state) form="(bp/agent-sessions-workflow-state \"$session\" \"$(esc "$name")\" \"$(esc "$step")\" \"$(esc "$comment")\" \"$agent\")" ;;
-      close) form="(bp/agent-sessions-workflow-close \"$session\" \"$(esc "$name")\" \"$(esc "$comment")\" \"$agent\")" ;;
+      close) form="(bp/agent-sessions-workflow-close \"$session\" \"$(esc "$name")\" \"$(esc "$comment")\" \"$agent\" \"$(esc "$step")\")" ;;
     esac
     output=$(call "$form") || exit 1
     case "$output" in

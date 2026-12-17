@@ -990,7 +990,8 @@ the shell's PATH.
 
 `emacs-share workflow --name N` lets an agent share a sequence of steps (or a
 plan with loops and branches) as a Graphviz DOT digraph, then report each step
-it enters with `--state STEP [--comment …]` and end it with `--close`. It
+it enters with `--state STEP [--comment …]` and end it with `--close`
+(optionally `--close --state STEP` to enter a last step and close at once). It
 exists because "where is the agent in what it said it would do" was otherwise
 only answerable by reading its terminal.
 

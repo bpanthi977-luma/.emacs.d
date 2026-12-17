@@ -177,6 +177,32 @@ plan, code, test, done"
                              (bp/agent-sessions-workflow-state
                               "terminal" "fix" "plan")))))
 
+(ert-deftest bp/agent-workflow-close-can-enter-a-last-step ()
+  (bp/agent-workflow-test--with-session
+    (bp/agent-workflow-test--share "fix" bp/agent-workflow-test--graph)
+    (bp/agent-sessions-workflow-state "terminal" "fix" "test")
+    ;; An unknown step is refused and records nothing: the workflow stays open.
+    (should (string-prefix-p "Unknown step `ship'"
+                             (bp/agent-sessions-workflow-close
+                              "terminal" "fix" nil nil "ship")))
+    (should (eq 'open (plist-get (bp/agent-workflow-test--find session "fix")
+                                 :status)))
+    (should (equal "Closed workflow fix at done"
+                   (bp/agent-sessions-workflow-close
+                    "terminal" "fix" "all green" nil "done")))
+    (let ((workflow (bp/agent-workflow-test--find session "fix")))
+      (should (eq 'closed (plist-get workflow :status)))
+      (should (equal "done" (plist-get workflow :state)))
+      (should (equal '("test" "done") (plist-get workflow :path)))
+      (should (equal "all green" (plist-get workflow :comment))))
+    ;; An empty step, as the command sends without --state, is no step.
+    (bp/agent-sessions-workflow-state "terminal" "fix" "code")
+    (should (equal "Closed workflow fix"
+                   (bp/agent-sessions-workflow-close "terminal" "fix" "" nil "")))
+    (should (equal '("test" "done" "code")
+                   (plist-get (bp/agent-workflow-test--find session "fix")
+                              :path)))))
+
 (ert-deftest bp/agent-workflow-workflows-are-per-session-and-ordered ()
   (bp/agent-workflow-test--with-session
     (bp/agent-workflow-test--share "first" "digraph { a -> b }")
@@ -424,10 +450,17 @@ fontcolor=\"#b2b2b2\"]")
             ;; Emacs got the graph, and the temporary file is gone afterwards.
             (should (string-match-p "digraph { a -> b }" logged))
             (should-not (file-exists-p (match-string 1 logged))))
+          ;; --close passes its last step, if any, after the agent id.
+          (with-temp-buffer
+            (should (= 0 (call-process script nil t nil "workflow" "--name" "fix"
+                                       "--close" "--state" "b"))))
+          (should (string-match-p
+                   "(bp/agent-sessions-workflow-close \"terminal-1\" \"fix\" \"\" \"\" \"b\")"
+                   (with-temp-buffer (insert-file-contents log) (buffer-string))))
           ;; Mixed forms are refused without calling Emacs.
           (with-temp-buffer
             (should (= 1 (call-process script nil t nil "workflow" "--name" "fix"
-                                       "--state" "a" "--close")))
+                                       "--file" "x.dot" "--close")))
             (should (string-match-p "--close takes only" (buffer-string)))))
       (delete-directory bin t)
       (delete-file log))))

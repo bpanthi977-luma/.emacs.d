@@ -3731,38 +3731,51 @@ COMMENT, when non-empty, is attached to the transition."
     (if (null session)
         (bp/agent-workflows--no-session session-id agent-session-id)
       (let* ((keys (bp/agent-sessions--session-note-keys session))
-             (workflow (bp/agent-workflows--find keys name))
-             (graph (and workflow (bp/agent-workflows--parse
-                                   (plist-get workflow :content))))
-             (nodes (and (consp graph) (plist-get graph :nodes)))
-             (previous (and workflow (plist-get workflow :state))))
-        (cond
-         ((null workflow)
-          (format "No workflow named `%s' in this session; share it first" name))
-         ((not (member state nodes))
-          (format "Unknown step `%s' in workflow %s; expected one of %s"
-                  state name (string-join nodes ", ")))
-         (t
-          (bp/agent-workflows--append
-           keys name "state" :state state
-           :comment (bp/agent-workflows--nonempty comment))
-          (bp/agent-workflows--changed keys name)
-          (concat (format "Workflow %s: %s" name state)
-                  (if (and previous (member previous nodes)
-                           (not (member (cons previous state)
-                                        (plist-get graph :edges))))
-                      (format " (no edge %s -> %s; drawn dashed)"
-                              previous state)
-                    ""))))))))
+             (workflow (bp/agent-workflows--find keys name)))
+        (or (if workflow
+                (bp/agent-workflows--check-step workflow name state)
+              (format "No workflow named `%s' in this session; share it first"
+                      name))
+            (bp/agent-workflows--enter keys workflow name state comment))))))
+
+(defun bp/agent-workflows--check-step (workflow name state)
+  "Why STATE is not a step of WORKFLOW NAME's current graph, or nil if it is."
+  (let* ((graph (bp/agent-workflows--parse (plist-get workflow :content)))
+         (nodes (and (consp graph) (plist-get graph :nodes))))
+    (unless (member state nodes)
+      (format "Unknown step `%s' in workflow %s; expected one of %s"
+              state name (string-join nodes ", ")))))
+
+(defun bp/agent-workflows--enter (keys workflow name state comment)
+  "Record entering STATE of WORKFLOW NAME under KEYS, with optional COMMENT.
+STATE must already be checked.  Returns the status line for the caller,
+noting a jump with no edge from the previous step."
+  (let* ((graph (bp/agent-workflows--parse (plist-get workflow :content)))
+         (nodes (plist-get graph :nodes))
+         (previous (plist-get workflow :state)))
+    (bp/agent-workflows--append
+     keys name "state" :state state
+     :comment (bp/agent-workflows--nonempty comment))
+    (bp/agent-workflows--changed keys name)
+    (concat (format "Workflow %s: %s" name state)
+            (if (and previous (member previous nodes)
+                     (not (member (cons previous state)
+                                  (plist-get graph :edges))))
+                (format " (no edge %s -> %s; drawn dashed)" previous state)
+              ""))))
 
 ;;;###autoload
-(defun bp/agent-sessions-workflow-close (session-id name &optional
-                                                    comment agent-session-id)
+(defun bp/agent-sessions-workflow-close (session-id name &optional comment
+                                                    agent-session-id state)
   "Close workflow NAME of the session in SESSION-ID, with optional COMMENT.
 A closed workflow leaves the session row's state column but keeps its line
-under the session until the user removes it with `k'."
+under the session until the user removes it with `k'.  STATE, when non-empty,
+is a last step to enter before closing.  It is checked as
+`bp/agent-sessions-workflow-state' checks one, before anything is recorded,
+so an unknown step leaves the workflow open.  COMMENT goes with the close."
   (let ((session (bp/agent-sessions--session-for-share
-                  session-id agent-session-id)))
+                  session-id agent-session-id))
+        (state (bp/agent-workflows--nonempty state)))
     (if (null session)
         (bp/agent-workflows--no-session session-id agent-session-id)
       (let* ((keys (bp/agent-sessions--session-note-keys session))
@@ -3772,11 +3785,16 @@ under the session until the user removes it with `k'."
           (format "No workflow named `%s' in this session" name))
          ((not (eq (plist-get workflow :status) 'open))
           (format "Workflow %s is already closed" name))
+         ((and state (bp/agent-workflows--check-step workflow name state)))
          (t
+          (when state
+            (bp/agent-workflows--enter keys workflow name state nil))
           (bp/agent-workflows--append
            keys name "close" :comment (bp/agent-workflows--nonempty comment))
           (bp/agent-workflows--changed keys name)
-          (format "Closed workflow %s" name)))))))
+          (if state
+              (format "Closed workflow %s at %s" name state)
+            (format "Closed workflow %s" name))))))))
 
 ;;;; The workflow buffer (`RET' on a workflow line)
 
