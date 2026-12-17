@@ -173,3 +173,29 @@ impl<T, K: AsRef<str> + ?Sized> Index<&K> for At<'_, T> {
         self.get(key.as_ref()).expect("no such key")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn each_prefix_sees_the_values_it_had() {
+        let mut m: Versioned<u32> = Versioned::default();
+        m.begin(0);
+        m.insert("a", 1);
+        m.begin(2);
+        *m.get_mut("a").unwrap() += 1;
+        *m.get_mut("a").unwrap() += 1;
+        m.insert("b", 7);
+        assert_eq!(m.at(0).get("a"), None);
+        assert_eq!(m.at(1).get("a"), Some(&1));
+        assert_eq!(m.at(2).get("a"), Some(&1));
+        assert_eq!(m.at(3).get("a"), Some(&3), "two changes in one event make one version");
+        assert_eq!(m.at(2).len(), 1);
+        assert_eq!(m.at(usize::MAX).len(), 2);
+        assert_eq!(m.version_count(), 3);
+        m.rewind(1);
+        assert_eq!(m["a"], 1);
+        assert!(!m.contains_key("b"));
+    }
+}

@@ -379,9 +379,12 @@ mod tests {
         f.write_all(text.as_bytes()).unwrap();
     }
     fn temp() -> PathBuf {
+        // Tests run in parallel and the clock may not tell them apart.
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "agent-graph-test-{}-{}",
+            "agent-graph-test-{}-{}-{}",
             std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
@@ -401,21 +404,30 @@ mod tests {
         assert_eq!(store.scan(&mut outbox), 1);
         assert_eq!(store.live.nodes["a"].status, "running");
         assert!(store.errors.is_empty());
-        assert_eq!(store.rebuilds, 0);
+        assert_eq!(store.rewinds, 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
-    fn a_late_outbox_rebuilds_the_replay_in_time_order() {
+    fn a_late_outbox_rewinds_the_replay_and_reads_the_rest_back() {
         let root = temp();
-        append(&root, "a", &format!("{}\n", line("a", 1, "2026-01-01T00:00:05Z", "agent_started", "{}")));
+        let early = line("a", 1, "2026-01-01T00:00:00Z", "agent_started", "{}");
+        let late = line("a", 2, "2026-01-01T00:00:05Z", "turn_started", "{}");
+        append(&root, "a", &format!("{early}\n{late}\n"));
         let (mut store, mut outbox) = (Store::new(), Outbox::new(&root));
         store.scan(&mut outbox);
+        assert_eq!(store.live.nodes["a"].status, "running");
+        // b's line names a time between a's two events.
         append(&root, "b", &format!("{}\n", line("b", 1, "2026-01-01T00:00:01Z", "agent_started", "{}")));
         store.scan(&mut outbox);
-        assert_eq!(store.rebuilds, 1);
-        assert_eq!(store.events[0].agent, "b");
-        assert_eq!(store.live.nodes.len(), 2);
+        assert_eq!(store.rewinds, 1);
+        let order: Vec<(&str, i64)> = store.events.iter().map(|s| (&*s.agent, s.seq)).collect();
+        assert_eq!(order, vec![("a", 1), ("b", 1), ("a", 2)]);
+        assert_eq!(store.live.nodes["a"].status, "running", "a's later event was read back and applied again");
+        assert_eq!(store.live.nodes["a"].turns, 1);
+        assert_eq!(store.live.at(2).nodes.len(), 2);
+        assert_eq!(store.live.at(2).nodes["a"].status, "idle");
+        assert!(store.errors.is_empty(), "{:?}", store.errors);
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -434,7 +446,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cursor_moves_forward_incrementally_and_back_by_replaying() {
+    fn every_moment_reads_off_the_versions() {
         let root = temp();
         let lines: String = (1..=3)
             .map(|i| {
@@ -453,13 +465,11 @@ mod tests {
         append(&root, "a", &lines);
         let (mut store, mut outbox) = (Store::new(), Outbox::new(&root));
         store.scan(&mut outbox);
-        let mut cursor = Cursor::default();
-        cursor.seek(&store, store.count_until("2026-01-01T00:00:01.000Z"));
-        assert_eq!(cursor.projection.nodes["a"].turns, 0);
-        cursor.seek(&store, 3);
-        assert_eq!(cursor.projection.nodes["a"].turns, 2);
-        cursor.seek(&store, 2);
-        assert_eq!(cursor.projection.nodes["a"].turns, 1);
+        let at = |upto: usize| store.live.at(upto).nodes["a"].turns;
+        assert_eq!(at(store.count_until("2026-01-01T00:00:01.000Z")), 0);
+        assert_eq!(at(3), 2);
+        assert_eq!(at(2), 1);
+        assert_eq!(store.live.at(0).nodes.len(), 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 }

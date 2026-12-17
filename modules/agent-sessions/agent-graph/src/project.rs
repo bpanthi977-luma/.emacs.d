@@ -1031,10 +1031,10 @@ mod tests {
         assert_eq!(p.nodes["child"].terminal_id.as_deref(), Some("t1"));
         let edge = &p.edges["spawn:s1"];
         assert_eq!(
-            (edge.from.as_deref(), edge.to.as_deref(), edge.status.as_str()),
+            (edge.from.as_deref(), edge.to.as_deref(), edge.status),
             (Some("parent"), Some("child"), "attempted")
         );
-        assert_eq!(p.roots(), vec!["parent".to_string()]);
+        assert_eq!(p.now().roots(), vec!["parent".to_string()]);
     }
 
     #[test]
@@ -1046,7 +1046,7 @@ mod tests {
         assert_eq!(p.nodes["a"].parent_instance_id.as_deref(), Some("p1"));
         assert_eq!(p.nodes["a"].resume_count, 1);
         assert_eq!(p.conflicts.len(), 1);
-        assert_eq!(p.conflicts[0].ignored, "p2");
+        assert_eq!(p.conflicts[0].1.ignored, "p2");
     }
 
     #[test]

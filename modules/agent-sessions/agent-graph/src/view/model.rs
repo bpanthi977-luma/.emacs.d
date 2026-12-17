@@ -377,6 +377,7 @@ pub fn status_summary(statuses: &[(String, usize)]) -> String {
 mod tests {
     use super::*;
     use crate::event::validate;
+    use crate::project::Projection;
     use serde_json::json;
 
     fn replay(lines: &[(&str, i64, &str, serde_json::Value)]) -> Projection {
@@ -405,7 +406,7 @@ mod tests {
         }
         let mut p = replay(&lines);
         for name in &names {
-            p.nodes.get_mut(name).unwrap().status = "stopped".into();
+            p.nodes.get_mut(name).unwrap().status = "stopped";
         }
         p
     }
@@ -414,7 +415,7 @@ mod tests {
     fn finished_children_fold_into_one_group_and_their_edges_merge() {
         let p = coordinator_with_finished_workers(5);
         let all = Settings { filter: Some(Filter::All), ..Settings::default() };
-        let model = build(&p, &Overlay::new(), &all);
+        let model = build(p.now(), &Overlay::new(), &all);
         let ids: Vec<&str> = model.items.iter().map(Item::id).collect();
         assert_eq!(ids, vec!["boss", "group:boss"]);
         assert_eq!(model.hidden, 5);
@@ -431,7 +432,7 @@ mod tests {
             expanded: HashMap::from([("boss".into(), GROUP_STEP)]),
             ..Settings::default()
         };
-        let model = build(&p, &Overlay::new(), &settings);
+        let model = build(p.now(), &Overlay::new(), &settings);
         assert_eq!(model.items.len(), 1 + GROUP_STEP + 1);
         assert_eq!(model.groups["boss"].opened, GROUP_STEP);
         assert_eq!(model.hidden, 5);
@@ -440,7 +441,7 @@ mod tests {
     #[test]
     fn the_default_view_shows_only_active_agents_and_their_parents() {
         let p = coordinator_with_finished_workers(5);
-        let model = build(&p, &Overlay::new(), &Settings::default());
+        let model = build(p.now(), &Overlay::new(), &Settings::default());
         let ids: Vec<&str> = model.items.iter().map(Item::id).collect();
         assert_eq!(ids, vec!["boss"]);
     }
@@ -449,7 +450,7 @@ mod tests {
     fn a_search_keeps_the_match_and_its_ancestors() {
         let p = coordinator_with_finished_workers(5);
         let settings = Settings { filter: Some(Filter::All), search: "w3".into(), ..Settings::default() };
-        let model = build(&p, &Overlay::new(), &settings);
+        let model = build(p.now(), &Overlay::new(), &settings);
         let ids: Vec<&str> = model.items.iter().map(Item::id).collect();
         assert_eq!(ids, vec!["boss", "w3"]);
     }
