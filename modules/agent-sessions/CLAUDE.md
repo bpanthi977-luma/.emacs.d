@@ -558,6 +558,20 @@ again) is smaller than the cost of a filter every caller has to get right.
 Each check snapshots and consumes in one Emacs call, so a message cannot arrive
 between reading and marking read.
 
+**A polling wait owns the mail, so nothing is pushed past it.** Delivery on
+arrival used to queue a reply into a Claude composer while the agent sat in
+`send-and-wait`. The queue consumed it, so the wait never saw it, and Claude
+runs a queued prompt only when the Bash call returns. The agent therefore
+waited out the whole timeout with its answer already in hand. Each poll now
+passes its interval to `check`, and until one interval plus
+`bp/agent-orchestration--poll-grace` has passed, `deliver` leaves the mail
+unread for the next poll. A poll that returns mail ends the hold. It is keyed
+on the polling itself, not on tool hooks, so a wait that is interrupted or
+times out stops holding within seconds, and the retry timer armed at the hold
+pushes what is still unread. A one-shot `check` passes no interval and holds
+nothing. A `wait --mailbox` doesn't hold mail either, since mailbox mail is
+never pushed.
+
 **Three types, split by whether a reply is expected.** `question` expects one,
 and its `Reply:` line names the `--type answer` command; `status` (the default)
 and `answer` do not, and their `Reply:` line is marked optional. `done` and
