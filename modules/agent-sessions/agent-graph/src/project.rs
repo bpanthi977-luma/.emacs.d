@@ -1,13 +1,17 @@
 //! Nodes and edges as a projection of the journal.
 //!
-//! The graph is never stored: it is what replaying the events in order
-//! produces.  `Projection::apply` takes one event at a time, so the live
-//! graph advances by each new event instead of replaying all of history, and
-//! the past is the same replay stopped earlier.
+//! The graph is what replaying the events in order produces.
+//! `Projection::apply` takes one event at a time, so the live graph advances
+//! by each new event instead of replaying all of history.  Every node, edge,
+//! spawn and message keeps a version for each event that changed it (see
+//! `versioned`), so the graph after any prefix of the replay is read off
+//! those versions (`Projection::at`), never replayed again.
 
 use crate::event::{Event, Kind, truthy, valid_id};
+use crate::versioned::{At, Versioned};
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::ops::Deref;
+use std::sync::Arc;
 
 /// Emacs's own journal: observations about other agents, never an agent.
 pub const CONTROL_PREFIX: &str = "emacs-control-";
@@ -16,8 +20,27 @@ pub fn is_control_writer(id: &str) -> bool {
     id.starts_with(CONTROL_PREFIX)
 }
 
+/// An agent.  Most events change only its status, times and counts, so
+/// those are copied into each version; what an agent is (`NodeCore`) is
+/// shared between versions until an event changes it.
 #[derive(Clone, Debug, Default)]
 pub struct Node {
+    core: Arc<NodeCore>,
+    pub status: String,
+    pub last_event_at: String,
+    pub heartbeat_at: Option<String>,
+    pub exit_reason: Option<String>,
+    pub session_started: bool,
+    pub resume_count: u32,
+    pub turns: u32,
+    pub turn_status: Option<String>,
+    pub previous_status: Option<String>,
+    pub tool_calls: u32,
+    pub retries: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct NodeCore {
     pub id: String,
     pub root_trace_id: Option<String>,
     pub parent_instance_id: Option<String>,
@@ -25,41 +48,54 @@ pub struct Node {
     pub runtime_type: String,
     pub label: String,
     pub role: String,
-    pub status: String,
     pub first_seen_at: String,
-    pub last_event_at: String,
-    pub heartbeat_at: Option<String>,
     pub terminal_id: Option<String>,
     pub session_id: Option<String>,
     pub cwd: Option<String>,
     pub process: Option<Map<String, Value>>,
     pub model: Option<Map<String, Value>>,
-    pub exit_reason: Option<String>,
     pub explicit_spawn: bool,
-    pub session_started: bool,
     pub started_evidence: Option<String>,
     pub agent_revision: Option<String>,
-    pub resume_count: u32,
-    pub turns: u32,
-    pub turn_status: Option<String>,
-    pub previous_status: Option<String>,
-    pub tool_calls: u32,
-    pub retries: u32,
     pub conflicts: Vec<Conflict>,
+}
+
+impl Deref for Node {
+    type Target = NodeCore;
+    fn deref(&self) -> &NodeCore {
+        &self.core
+    }
+}
+
+/// Set a shared field only when the value differs, so an event repeating
+/// what is already known does not copy the shared part.
+macro_rules! set_core {
+    ($item:expr, $field:ident, $value:expr) => {{
+        let value = $value;
+        if $item.$field != value {
+            $item.core_mut().$field = value;
+        }
+    }};
 }
 
 impl Node {
     fn blank(id: &str, at: &str) -> Node {
         Node {
-            id: id.to_string(),
-            runtime_type: "unknown".into(),
-            label: id.chars().take(10).collect(),
-            role: "unknown".into(),
+            core: Arc::new(NodeCore {
+                id: id.to_string(),
+                runtime_type: "unknown".into(),
+                label: id.chars().take(10).collect(),
+                role: "unknown".into(),
+                first_seen_at: at.to_string(),
+                ..NodeCore::default()
+            }),
             status: "unknown".into(),
-            first_seen_at: at.to_string(),
             last_event_at: at.to_string(),
             ..Node::default()
         }
+    }
+    fn core_mut(&mut self) -> &mut NodeCore {
+        Arc::make_mut(&mut self.core)
     }
     /// What the view draws of an agent; replay marks an event that changes it.
     fn look(&self) -> u64 {
@@ -70,15 +106,28 @@ impl Node {
     }
 }
 
+/// A relationship: its status and last time per version, the rest shared.
+#[derive(Clone, Debug, Default)]
+pub struct Edge {
+    core: Arc<EdgeCore>,
+    pub status: String,
+    pub last_at: String,
+}
+
+impl Deref for Edge {
+    type Target = EdgeCore;
+    fn deref(&self) -> &EdgeCore {
+        &self.core
+    }
+}
+
 /// Kept whole as the producer recorded it, though not every field is drawn.
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
-pub struct Edge {
+pub struct EdgeCore {
     pub id: String,
     pub kind: &'static str,
     pub first_at: String,
-    pub last_at: String,
-    pub status: String,
     pub from: Option<String>,
     pub to: Option<String>,
     pub parent_instance_id: Option<String>,
@@ -101,6 +150,9 @@ pub struct Edge {
 impl Edge {
     pub fn key(&self) -> String {
         edge_key(self.kind, &self.id)
+    }
+    fn core_mut(&mut self) -> &mut EdgeCore {
+        Arc::make_mut(&mut self.core)
     }
 }
 
@@ -193,22 +245,31 @@ struct EdgeFields {
 
 #[derive(Clone, Default)]
 pub struct Projection {
-    pub nodes: HashMap<String, Node>,
-    pub edges: HashMap<String, Edge>,
-    pub spawns: HashMap<String, Spawn>,
-    pub messages: HashMap<String, Message>,
-    pub conflicts: Vec<Conflict>,
+    pub nodes: Versioned<Node>,
+    pub edges: Versioned<Edge>,
+    pub spawns: Versioned<Spawn>,
+    pub messages: Versioned<Message>,
+    /// Each with the event that recorded it.
+    conflicts: Vec<(u32, Conflict)>,
     /// Who held a terminal or agent session at each moment of replay.  A mail
     /// endpoint or legacy coordinator named only by terminal resolves through
     /// these, and the result is labelled with that evidence, never identity.
-    terminals: HashMap<String, String>,
-    sessions: HashMap<String, String>,
-    /// How many events have been applied.
+    terminals: Versioned<String>,
+    sessions: Versioned<String>,
+    /// How many events have been applied; the next one is event `applied`.
     pub applied: usize,
-    /// Latest event time applied.
-    pub latest: Option<String>,
-    invalid_ids: u64,
+    /// The events that named an invalid id, each of which got a fresh one.
+    invalid_ids: Vec<u32>,
     touched: Option<Vec<(Touched, Option<Look>)>>,
+}
+
+/// The graph as it stood after a prefix of the replay.
+#[derive(Clone, Copy)]
+pub struct Graph<'a> {
+    pub nodes: At<'a, Node>,
+    pub edges: At<'a, Edge>,
+    pub spawns: At<'a, Spawn>,
+    conflicts: &'a [(u32, Conflict)],
 }
 
 #[derive(Clone, PartialEq)]
@@ -244,24 +305,28 @@ fn valid(value: Option<&Value>) -> Option<String> {
         _ => None,
     }
 }
-fn later(a: &str, b: &str) -> String {
-    if a > b { a.to_string() } else { b.to_string() }
-}
-fn earlier(a: &str, b: &str) -> String {
-    if a < b { a.to_string() } else { b.to_string() }
+
+/// What a first-writer-wins field makes of a new value.
+enum Claim {
+    /// No value, or a different one already held (recorded as a conflict).
+    Refused,
+    /// The value already held.
+    Held,
+    /// The first value: to be stored.
+    First(String),
 }
 
 /// Identity fields are first-writer-wins: a late delivery or a status update
 /// never claims a new parent.  The ignored value is kept as evidence.
 fn first_writer(
-    slot: &mut Option<String>,
+    slot: &Option<String>,
     value: Option<String>,
     field: &'static str,
     subject: &str,
     event: &Event,
     found: &mut Vec<Conflict>,
-) -> bool {
-    let Some(value) = value else { return false };
+) -> Claim {
+    let Some(value) = value else { return Claim::Refused };
     match slot {
         Some(kept) if *kept != value => {
             found.push(Conflict {
@@ -271,13 +336,25 @@ fn first_writer(
                 ignored: value,
                 event_id: event.event_id.clone(),
             });
-            false
+            Claim::Refused
         }
-        _ => {
-            *slot = Some(value);
-            true
-        }
+        Some(_) => Claim::Held,
+        None => Claim::First(value),
     }
+}
+
+/// Apply a first-writer-wins FIELD of ITEM; true if ITEM now holds the value.
+macro_rules! claim {
+    ($item:expr, $field:ident, $value:expr, $subject:expr, $event:expr, $found:expr) => {
+        match first_writer(&$item.$field, $value, stringify!($field), $subject, $event, $found) {
+            Claim::Refused => false,
+            Claim::Held => true,
+            Claim::First(value) => {
+                $item.core_mut().$field = Some(value);
+                true
+            }
+        }
+    };
 }
 
 const SUBJECTLESS: [Kind; 8] = [
@@ -307,14 +384,61 @@ impl Projection {
         touched.into_iter().any(|(key, before)| self.look(&key) != before)
     }
 
-    /// Apply one event without noting whether it changed what is drawn:
-    /// the cheaper path for replaying history.
+    /// Apply one event without noting whether it changed what is drawn.
     pub fn advance(&mut self, event: &Event) {
+        let now = self.applied as u32;
+        self.nodes.begin(now);
+        self.edges.begin(now);
+        self.spawns.begin(now);
+        self.messages.begin(now);
+        self.terminals.begin(now);
+        self.sessions.begin(now);
         self.apply_inner(event);
         self.applied += 1;
-        if self.latest.as_deref().is_none_or(|l| event.at.as_str() > l) {
-            self.latest = Some(event.at.clone());
+    }
+
+    /// The graph after the first UPTO events (all of them, if more).
+    pub fn at(&self, upto: usize) -> Graph<'_> {
+        let upto = upto.min(self.applied);
+        Graph {
+            nodes: self.nodes.at(upto),
+            edges: self.edges.at(upto),
+            spawns: self.spawns.at(upto),
+            conflicts: &self.conflicts[..self.conflicts.partition_point(|(at, _)| (*at as usize) < upto)],
         }
+    }
+
+    /// The graph after every event applied so far.
+    pub fn now(&self) -> Graph<'_> {
+        self.at(self.applied)
+    }
+
+    /// Undo every event from UPTO on, so that replay can continue from
+    /// there: an event that belongs earlier than ones already applied is
+    /// fitted in by rewinding to its place and applying it and the rest again.
+    pub fn rewind(&mut self, upto: usize) {
+        if upto >= self.applied {
+            return;
+        }
+        self.nodes.rewind(upto);
+        self.edges.rewind(upto);
+        self.spawns.rewind(upto);
+        self.messages.rewind(upto);
+        self.terminals.rewind(upto);
+        self.sessions.rewind(upto);
+        self.conflicts.truncate(self.conflicts.partition_point(|(at, _)| (*at as usize) < upto));
+        self.invalid_ids.truncate(self.invalid_ids.partition_point(|&at| (at as usize) < upto));
+        self.applied = upto;
+    }
+
+    /// How many versions the history keeps, for measuring.
+    pub fn version_count(&self) -> usize {
+        self.nodes.version_count()
+            + self.edges.version_count()
+            + self.spawns.version_count()
+            + self.messages.version_count()
+            + self.terminals.version_count()
+            + self.sessions.version_count()
     }
 
     fn look(&self, key: &Touched) -> Option<Look> {
@@ -340,62 +464,62 @@ impl Projection {
         let id = if valid_id(id) {
             id.to_string()
         } else {
-            self.invalid_ids += 1;
-            format!("invalid-{}", self.invalid_ids)
+            self.invalid_ids.push(self.applied as u32);
+            format!("invalid-{}", self.invalid_ids.len())
         };
         self.touch(|| Touched::Node(id.clone()));
-        let n = self.nodes.entry(id.clone()).or_insert_with(|| Node::blank(&id, &event.at));
+        let n = self.nodes.get_or_insert_with(&id, || Node::blank(&id, &event.at));
         let mut found = Vec::new();
         let subject = format!("node:{id}");
-        first_writer(&mut n.root_trace_id, fields.root_trace_id, "root_trace_id", &subject, event, &mut found);
-        first_writer(
-            &mut n.parent_instance_id,
-            fields.parent_instance_id,
-            "parent_instance_id",
-            &subject,
-            event,
-            &mut found,
-        );
-        first_writer(&mut n.spawn_id, fields.spawn_id, "spawn_id", &subject, event, &mut found);
+        claim!(n, root_trace_id, fields.root_trace_id, &subject, event, &mut found);
+        claim!(n, parent_instance_id, fields.parent_instance_id, &subject, event, &mut found);
+        claim!(n, spawn_id, fields.spawn_id, &subject, event, &mut found);
         let terminal = fields.terminal_id.clone();
-        if first_writer(&mut n.terminal_id, fields.terminal_id, "terminal_id", &subject, event, &mut found) {
-            self.terminals.insert(terminal.unwrap(), id.clone());
+        if claim!(n, terminal_id, fields.terminal_id, &subject, event, &mut found) {
+            self.terminals.insert(&terminal.unwrap(), id.clone());
         }
         let session = fields.session_id.clone();
-        if first_writer(&mut n.session_id, fields.session_id, "session_id", &subject, event, &mut found) {
-            self.sessions.insert(session.unwrap(), id.clone());
+        if claim!(n, session_id, fields.session_id, &subject, event, &mut found) {
+            self.sessions.insert(&session.unwrap(), id.clone());
         }
         if let Some(v) = fields.runtime_type {
-            n.runtime_type = v;
+            set_core!(n, runtime_type, v);
         }
         if let Some(v) = fields.role {
-            n.role = v;
+            set_core!(n, role, v);
         }
         if let Some(v) = fields.label {
-            n.label = v;
+            set_core!(n, label, v);
         }
         if let Some(v) = fields.cwd {
-            n.cwd = Some(v);
+            set_core!(n, cwd, Some(v));
         }
         if let Some(v) = fields.process {
-            n.process = Some(v);
+            set_core!(n, process, Some(v));
         }
         if let Some(v) = fields.model {
-            n.model = Some(v);
+            set_core!(n, model, Some(v));
         }
         if let Some(v) = fields.agent_revision {
-            n.agent_revision = Some(v);
+            set_core!(n, agent_revision, Some(v));
         }
         if let Some(v) = fields.explicit_spawn {
-            n.explicit_spawn = v;
+            set_core!(n, explicit_spawn, v);
         }
-        n.last_event_at = later(&n.last_event_at, &event.at);
-        n.first_seen_at = earlier(&n.first_seen_at, &event.at);
+        if event.at > n.last_event_at {
+            n.last_event_at = event.at.clone();
+        }
+        if event.at < n.first_seen_at {
+            n.core_mut().first_seen_at = event.at.clone();
+        }
         if n.root_trace_id.is_none() {
-            n.root_trace_id = Some(id.clone());
+            n.core_mut().root_trace_id = Some(id.clone());
         }
-        n.conflicts.extend(found.iter().cloned());
-        self.conflicts.extend(found);
+        if !found.is_empty() {
+            n.core_mut().conflicts.extend(found.iter().cloned());
+            let now = self.applied as u32;
+            self.conflicts.extend(found.into_iter().map(|c| (now, c)));
+        }
         id
     }
 
@@ -406,36 +530,19 @@ impl Projection {
         if kind != "child" {
             self.touch(|| Touched::Edge(key.clone()));
         }
-        let e = self.edges.entry(key.clone()).or_insert_with(|| Edge {
-            id: id.clone(),
-            kind,
-            first_at: event.at.clone(),
-            last_at: event.at.clone(),
+        let e = self.edges.get_or_insert_with(&key, || Edge {
+            core: Arc::new(EdgeCore { id: id.clone(), kind, first_at: event.at.clone(), ..EdgeCore::default() }),
             status: "recorded".into(),
-            ..Edge::default()
+            last_at: event.at.clone(),
         });
         let mut found = Vec::new();
         let subject = format!("edge:{key}");
-        first_writer(&mut e.from, fields.from, "from", &subject, event, &mut found);
-        first_writer(&mut e.to, fields.to, "to", &subject, event, &mut found);
-        first_writer(
-            &mut e.child_instance_id,
-            fields.child_instance_id,
-            "child_instance_id",
-            &subject,
-            event,
-            &mut found,
-        );
-        first_writer(
-            &mut e.parent_instance_id,
-            fields.parent_instance_id,
-            "parent_instance_id",
-            &subject,
-            event,
-            &mut found,
-        );
-        first_writer(&mut e.root_trace_id, fields.root_trace_id, "root_trace_id", &subject, event, &mut found);
-        macro_rules! set { ($($f:ident),*) => { $( if fields.$f.is_some() { e.$f = fields.$f; } )* } }
+        claim!(e, from, fields.from, &subject, event, &mut found);
+        claim!(e, to, fields.to, &subject, event, &mut found);
+        claim!(e, child_instance_id, fields.child_instance_id, &subject, event, &mut found);
+        claim!(e, parent_instance_id, fields.parent_instance_id, &subject, event, &mut found);
+        claim!(e, root_trace_id, fields.root_trace_id, &subject, event, &mut found);
+        macro_rules! set { ($($f:ident),*) => { $( if fields.$f.is_some() { set_core!(e, $f, fields.$f); } )* } }
         set!(
             runtime_type,
             spawner,
@@ -449,7 +556,9 @@ impl Projection {
             subject,
             message_type
         );
-        e.last_at = later(&e.last_at, &event.at);
+        if event.at > e.last_at {
+            e.last_at = event.at.clone();
+        }
         e.status = match event.kind {
             Kind::SpawnRequested => "requested".into(),
             Kind::SpawnAttempted => "attempted".into(),
@@ -458,7 +567,8 @@ impl Projection {
             Kind::MailRead => "read".into(),
             _ => fields.status.unwrap_or_else(|| e.status.clone()),
         };
-        self.conflicts.extend(found);
+        let now = self.applied as u32;
+        self.conflicts.extend(found.into_iter().map(|c| (now, c)));
         key
     }
 
@@ -506,7 +616,8 @@ impl Projection {
                 let id = id.unwrap();
                 if control {
                     let evidence = text_or(p.get("evidence"), "emacs-control");
-                    self.nodes.get_mut(&id).unwrap().started_evidence = Some(evidence);
+                    let n = self.nodes.get_mut(&id).unwrap();
+                    set_core!(n, started_evidence, Some(evidence));
                 }
                 let current_label = self.nodes[&id].label.clone();
                 let label = text(p.get("task_label")).unwrap_or_else(|| text_or(p.get("label"), &current_label));
@@ -548,7 +659,7 @@ impl Projection {
                 }
                 n.turns += 1;
                 if p.get("model").is_some_and(truthy) {
-                    n.model = Some(object(p.get("model")));
+                    set_core!(n, model, Some(object(p.get("model"))));
                 }
             }
             TurnEnded => {
@@ -584,7 +695,7 @@ impl Projection {
             Label => {
                 let n = self.nodes.get_mut(id.as_ref().unwrap()).unwrap();
                 if let Some(label) = text(p.get("label")) {
-                    n.label = label;
+                    set_core!(n, label, label);
                 }
             }
             SpawnRequested | SpawnRole => self.spawn_requested(event, id, control),
@@ -601,7 +712,7 @@ impl Projection {
                 );
                 let n = self.nodes.get_mut(&child).unwrap();
                 if n.process.is_none() {
-                    n.process = Some(object(p.get("process")));
+                    n.core_mut().process = Some(object(p.get("process")));
                 }
                 if self.edges.contains_key(&edge_key("spawn", &sid)) {
                     self.edge("spawn", Some(sid), event, EdgeFields::default());
@@ -744,16 +855,19 @@ impl Projection {
                 );
             }
         }
-        self.spawns.entry(spawn_id.clone()).or_insert_with(|| Spawn {
-            id: spawn_id,
-            from: parent_id,
-            to: child_id,
-            tool_call_id: text(p.get("spawn_tool_call_id")),
-            requested_at: event.at.clone(),
-            status: "requested",
-            exit_code: None,
-            finished_at: None,
-        });
+        if !self.spawns.contains_key(&spawn_id) {
+            let spawn = Spawn {
+                id: spawn_id.clone(),
+                from: parent_id,
+                to: child_id,
+                tool_call_id: text(p.get("spawn_tool_call_id")),
+                requested_at: event.at.clone(),
+                status: "requested",
+                exit_code: None,
+                finished_at: None,
+            };
+            self.spawns.insert(&spawn_id, spawn);
+        }
     }
 
     fn mail(&mut self, event: &Event) {
@@ -762,7 +876,7 @@ impl Projection {
         let from = self.party(p.get("from"));
         let to = self.party(p.get("to"));
         let subject = text(p.get("subject"));
-        let message = self.messages.entry(message_id.clone()).or_insert_with(|| Message {
+        let message = self.messages.get_or_insert_with(&message_id, || Message {
             id: message_id.clone(),
             from: from.clone(),
             to: to.clone(),
@@ -806,10 +920,12 @@ impl Projection {
         );
         self.edges.get_mut(&key).unwrap().status = status.into();
     }
+}
 
+impl<'a> Graph<'a> {
     /// Edges in a stable order: first observed, then id.
-    pub fn sorted_edges(&self) -> Vec<&Edge> {
-        let mut edges: Vec<&Edge> = self.edges.values().collect();
+    pub fn sorted_edges(&self) -> Vec<&'a Edge> {
+        let mut edges: Vec<&'a Edge> = self.edges.values().collect();
         edges.sort_by(|a, b| a.first_at.cmp(&b.first_at).then_with(|| a.id.cmp(&b.id)));
         edges
     }
@@ -828,6 +944,10 @@ impl Projection {
             .collect();
         roots.sort();
         roots
+    }
+
+    pub fn conflicts(&self) -> impl Iterator<Item = &'a Conflict> + 'a {
+        self.conflicts.iter().map(|(_, c)| c)
     }
 
     /// Recorded conflicts plus self-referencing parents, which are kept as

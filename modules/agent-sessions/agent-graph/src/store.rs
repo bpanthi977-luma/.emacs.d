@@ -4,15 +4,20 @@
 //! else writes that file, so the files are the whole record: there is no
 //! database to keep in step with them.  Reading remembers how far into each
 //! file it got and reads only what was appended since; a torn final line is
-//! left for the next read.  New events that come after everything already
-//! replayed are applied to the live graph one by one; one that belongs
-//! earlier (a late outbox) rebuilds the replay, which is the only full pass.
+//! left for the next read.
+//!
+//! Events are applied to the replay once, in order, and then only a stamp of
+//! each is kept: the replay's versions hold everything the graph needs at
+//! any moment.  An event that belongs before ones already applied (a late
+//! outbox) rewinds the replay to its place; the events after it are read
+//! back from their files by the stamps' offsets and applied again.
 
-use crate::event::{Event, EventRef, parse_line};
+use crate::event::{Event, Kind, iso, parse_line};
 use crate::project::Projection;
-use std::collections::HashMap;
+use chrono::{TimeZone, Utc};
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -39,11 +44,61 @@ struct Tail {
 pub struct Outbox {
     pub root: PathBuf,
     tails: HashMap<PathBuf, Tail>,
+    /// Each file read gets a number, which events carry to say where their
+    /// line is.
+    numbers: HashMap<PathBuf, u32>,
+    paths: Vec<PathBuf>,
 }
 
 impl Outbox {
     pub fn new(root: impl Into<PathBuf>) -> Outbox {
-        Outbox { root: root.into(), tails: HashMap::new() }
+        Outbox { root: root.into(), tails: HashMap::new(), numbers: HashMap::new(), paths: Vec::new() }
+    }
+
+    fn number(&mut self, file: &Path) -> u32 {
+        if let Some(&n) = self.numbers.get(file) {
+            return n;
+        }
+        let n = self.paths.len() as u32;
+        self.paths.push(file.to_path_buf());
+        self.numbers.insert(file.to_path_buf(), n);
+        n
+    }
+
+    /// Read again the events whose lines start at ORIGINS, as `Event::origin`
+    /// names them.  A line that no longer reads as an event is an error.
+    pub fn reread(&self, origins: &[(u32, u64)]) -> (Vec<Event>, Vec<IngestError>) {
+        let (mut found, mut errors) = (Vec::new(), Vec::new());
+        let mut by_file: HashMap<u32, Vec<u64>> = HashMap::new();
+        for &(file, offset) in origins {
+            by_file.entry(file).or_default().push(offset);
+        }
+        for (number, mut offsets) in by_file {
+            offsets.sort_unstable();
+            let path = &self.paths[number as usize];
+            let mut fail = |error: String| errors.push(IngestError { file: path.clone(), line: 0, error });
+            let Ok(file) = File::open(path) else {
+                fail("outbox file disappeared".into());
+                continue;
+            };
+            let mut reader = BufReader::new(file);
+            for offset in offsets {
+                let mut line = Vec::new();
+                if reader.seek(SeekFrom::Start(offset)).is_err() || reader.read_until(b'\n', &mut line).is_err() {
+                    fail(format!("could not read back offset {offset}"));
+                    continue;
+                }
+                let text = String::from_utf8_lossy(&line);
+                match parse_line(text.trim()) {
+                    Ok(mut event) => {
+                        event.origin = (number, offset);
+                        found.push(event);
+                    }
+                    Err(error) => fail(format!("read back at offset {offset}: {error}")),
+                }
+            }
+        }
+        (found, errors)
     }
 
     /// Every outbox file under the root.
@@ -70,8 +125,8 @@ impl Outbox {
     /// new events and bad lines, for `Store::merge`.  Many files are read
     /// on several threads: the first read of a long history is mostly JSON.
     pub fn read(&mut self, files: &[PathBuf]) -> (Vec<Event>, Vec<IngestError>) {
-        let jobs: Vec<(PathBuf, Tail)> =
-            files.iter().map(|f| (f.clone(), self.tails.remove(f).unwrap_or_default())).collect();
+        let jobs: Vec<(PathBuf, u32, Tail)> =
+            files.iter().map(|f| (f.clone(), self.number(f), self.tails.remove(f).unwrap_or_default())).collect();
         let threads = if jobs.len() < 64 { 1 } else { std::thread::available_parallelism().map_or(4, |n| n.get()) };
         let chunk = jobs.len().div_ceil(threads).max(1);
         let results: Vec<Vec<FileRead>> = std::thread::scope(|scope| {
@@ -80,8 +135,8 @@ impl Outbox {
                 .map(|part| {
                     scope.spawn(move || {
                         part.iter()
-                            .map(|(file, tail)| {
-                                let (tail, events, errors) = read_tail(file, tail.clone());
+                            .map(|(file, number, tail)| {
+                                let (tail, events, errors) = read_tail(file, *number, tail.clone());
                                 (file.clone(), tail, events, errors)
                             })
                             .collect()
@@ -100,105 +155,147 @@ impl Outbox {
     }
 }
 
-/// Replayed history: every accepted event and the live graph.
+/// What is kept of an applied event: enough to order, list and find it.
+#[derive(Clone, Debug)]
+pub struct Stamp {
+    pub ms: i64,
+    pub agent: Arc<str>,
+    pub seq: i64,
+    pub kind: Kind,
+    /// The agent it is about: its writer, or for Emacs's observations the
+    /// agent observed.
+    pub subject: Arc<str>,
+    origin: (u32, u64),
+}
+
+impl Stamp {
+    fn key(&self) -> (i64, &str, i64) {
+        (self.ms, &self.agent, self.seq)
+    }
+    /// When it happened, as the journals' normalized time.
+    pub fn at(&self) -> String {
+        Utc.timestamp_millis_opt(self.ms).single().map(iso).unwrap_or_default()
+    }
+}
+
+/// Replayed history: a stamp of every accepted event and the replay.
 pub struct Store {
     /// (agent, seq) → fingerprint of the copy kept.
-    seen: HashMap<(String, i64), u64>,
+    seen: HashMap<(Arc<str>, i64), u64>,
+    /// One copy of each writer's id, shared by its stamps.
+    agents: HashSet<Arc<str>>,
     /// Every accepted event, in replay order.
-    pub events: Vec<EventRef>,
+    pub events: Vec<Stamp>,
     /// Indices into `events` of the events that change what the view draws.
     /// Playback and stepping move through these.
     pub changes: Vec<usize>,
+    /// The replay of `events`: the live graph, and through its versions the
+    /// graph at any earlier moment.
     pub live: Projection,
     pub errors: Vec<IngestError>,
     /// Bumped whenever `events` changes.
     pub revision: u64,
-    /// Bumped when `events` was reordered rather than appended to, so anyone
-    /// holding an index into it must start over.
-    pub epoch: u64,
-    pub rebuilds: u64,
+    /// How often a late event rewound the replay.
+    pub rewinds: u64,
 }
 
 impl Store {
     pub fn new() -> Store {
         Store {
             seen: HashMap::new(),
+            agents: HashSet::new(),
             events: Vec::new(),
             changes: Vec::new(),
             live: Projection::new(),
             errors: Vec::new(),
             revision: 0,
-            epoch: 0,
-            rebuilds: 0,
+            rewinds: 0,
         }
     }
 
-    /// Accept NEW events: drop exact duplicates, record a different event
-    /// reusing an (agent, seq) as an error and keep the first, then advance
-    /// the live graph.  Returns how many were accepted.
-    pub fn merge(&mut self, new: Vec<Event>, errors: Vec<IngestError>) -> usize {
+    /// Accept NEW events, read from OUTBOX: drop exact duplicates, record a
+    /// different event reusing an (agent, seq) as an error and keep the
+    /// first, then apply them.  Returns how many were accepted.
+    pub fn merge(&mut self, new: Vec<Event>, errors: Vec<IngestError>, outbox: &Outbox) -> usize {
         self.errors.extend(errors);
-        let mut accepted: Vec<EventRef> = Vec::new();
+        let mut accepted: Vec<Event> = Vec::new();
         for event in new {
-            let print = event.print;
-            match self.seen.get(&(event.agent.clone(), event.seq)) {
-                Some(&kept) if kept == print => {}
+            let agent = self.agent(&event.agent);
+            match self.seen.get(&(agent.clone(), event.seq)) {
+                Some(&kept) if kept == event.print => {}
                 Some(_) => self.errors.push(IngestError {
                     file: PathBuf::from(&event.agent),
                     line: 0,
                     error: format!("Conflicting event at {}/{}: kept the first copy", event.agent, event.seq),
                 }),
                 None => {
-                    self.seen.insert((event.agent.clone(), event.seq), print);
-                    accepted.push(Arc::new(event));
+                    self.seen.insert((agent, event.seq), event.print);
+                    accepted.push(event);
                 }
             }
         }
         if accepted.is_empty() {
             return 0;
         }
-        accepted.sort_by(|a, b| a.key().cmp(&b.key()));
         let count = accepted.len();
-        let in_order = self.events.last().is_none_or(|last| last.key() < accepted[0].key());
-        if in_order {
-            for event in accepted {
-                let index = self.events.len();
-                if self.live.apply(&event) {
-                    self.changes.push(index);
-                }
-                self.events.push(event);
+        accepted.sort_by(|a, b| a.key().cmp(&b.key()));
+        let place = {
+            let first = accepted[0].key();
+            self.events.partition_point(|s| s.key() < first)
+        };
+        if place < self.events.len() {
+            let origins: Vec<(u32, u64)> = self.events[place..].iter().map(|s| s.origin).collect();
+            let (again, problems) = outbox.reread(&origins);
+            self.errors.extend(problems);
+            accepted.extend(again);
+            accepted.sort_by(|a, b| a.key().cmp(&b.key()));
+            self.events.truncate(place);
+            self.changes.truncate(self.changes.partition_point(|&i| i < place));
+            self.live.rewind(place);
+            self.rewinds += 1;
+        }
+        for event in accepted {
+            let index = self.events.len();
+            if self.live.apply(&event) {
+                self.changes.push(index);
             }
-        } else {
-            self.events.extend(accepted);
-            self.events.sort_by(|a, b| a.key().cmp(&b.key()));
-            self.rebuild();
+            let agent = self.agent(&event.agent);
+            let subject = match event.payload.get("subject_instance_id").and_then(|s| s.as_str()) {
+                Some(subject) => self.agent(subject),
+                None => agent.clone(),
+            };
+            self.events.push(Stamp {
+                ms: event.ms,
+                agent,
+                seq: event.seq,
+                kind: event.kind,
+                subject,
+                origin: event.origin,
+            });
         }
         self.revision += 1;
         count
     }
 
-    fn rebuild(&mut self) {
-        self.live = Projection::new();
-        self.changes.clear();
-        for (index, event) in self.events.iter().enumerate() {
-            if self.live.apply(event) {
-                self.changes.push(index);
-            }
+    fn agent(&mut self, id: &str) -> Arc<str> {
+        if let Some(agent) = self.agents.get(id) {
+            return agent.clone();
         }
-        self.epoch += 1;
-        self.rebuilds += 1;
+        let agent: Arc<str> = Arc::from(id);
+        self.agents.insert(agent.clone());
+        agent
     }
 
     /// Read every file of OUTBOX from where the last read stopped.
     pub fn scan(&mut self, outbox: &mut Outbox) -> usize {
         let files = outbox.files();
         let (events, errors) = outbox.read(&files);
-        self.merge(events, errors)
+        self.merge(events, errors, outbox)
     }
 
     /// How many events happened at or before AT: the replay prefix for AT.
     pub fn count_until(&self, at: &str) -> usize {
-        self.events.partition_point(|e| e.at.as_str() <= at)
+        self.count_until_ms(crate::event::millis(at))
     }
 
     /// How many events happened at or before MS: the replay prefix for it.
@@ -208,7 +305,7 @@ impl Store {
 }
 
 /// Read FILE from where TAIL says the last read stopped.
-fn read_tail(file: &Path, mut tail: Tail) -> (Tail, Vec<Event>, Vec<IngestError>) {
+fn read_tail(file: &Path, number: u32, mut tail: Tail) -> (Tail, Vec<Event>, Vec<IngestError>) {
     let (mut found, mut errors) = (Vec::new(), Vec::new());
     let Ok(mut handle) = File::open(file) else { return (tail, found, errors) };
     let Ok(length) = handle.metadata().map(|m| m.len()) else { return (tail, found, errors) };
@@ -228,10 +325,17 @@ fn read_tail(file: &Path, mut tail: Tail) -> (Tail, Vec<Event>, Vec<IngestError>
         let end = bytes[start..].iter().position(|&b| b == b'\n').map(|i| start + i);
         let line = &bytes[start..end.unwrap_or(bytes.len())];
         let text = String::from_utf8_lossy(line);
+        let origin = (number, tail.offset);
+        let parse = |text: &str| {
+            parse_line(text).map(|mut event| {
+                event.origin = origin;
+                event
+            })
+        };
         let Some(end) = end else {
             // A final line without its newline is accepted only if it is
             // already a whole event; otherwise its writer is mid-append.
-            if let Ok(event) = parse_line(text.trim()) {
+            if let Ok(event) = parse(text.trim()) {
                 tail.offset += line.len() as u64;
                 tail.lines += 1;
                 found.push(event);
@@ -241,7 +345,7 @@ fn read_tail(file: &Path, mut tail: Tail) -> (Tail, Vec<Event>, Vec<IngestError>
         tail.offset += line.len() as u64 + 1;
         tail.lines += 1;
         if !text.trim().is_empty() {
-            match parse_line(text.trim()) {
+            match parse(text.trim()) {
                 Ok(event) => found.push(event),
                 Err(error) => errors.push(IngestError { file: file.to_path_buf(), line: tail.lines, error }),
             }
@@ -249,29 +353,6 @@ fn read_tail(file: &Path, mut tail: Tail) -> (Tail, Vec<Event>, Vec<IngestError>
         start = end + 1;
     }
     (tail, found, errors)
-}
-
-/// The graph replayed up to a moment, advanced forward incrementally so
-/// playback, stepping and scrubbing forward cost only the events in between.
-#[derive(Clone, Default)]
-pub struct Cursor {
-    pub projection: Projection,
-    pub upto: usize,
-    pub epoch: u64,
-}
-
-impl Cursor {
-    /// Move to the replay of the first UPTO events of STORE.
-    pub fn seek(&mut self, store: &Store, upto: usize) {
-        let upto = upto.min(store.events.len());
-        if self.epoch != store.epoch || upto < self.upto {
-            *self = Cursor { epoch: store.epoch, ..Cursor::default() };
-        }
-        for event in &store.events[self.upto..upto] {
-            self.projection.advance(event);
-        }
-        self.upto = upto;
-    }
 }
 
 #[cfg(test)]

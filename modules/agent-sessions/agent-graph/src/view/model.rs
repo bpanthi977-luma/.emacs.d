@@ -12,7 +12,7 @@
 //!   one kind between the same two nodes merge into one with a count.
 
 use crate::liveness::Overlay;
-use crate::project::{Edge, Node, Projection};
+use crate::project::{Edge, Graph, Node};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const GROUP_MIN: usize = 3;
@@ -128,13 +128,13 @@ fn view(node: &Node, overlay: &Overlay) -> AgentView {
 }
 
 /// The edges the view knows: everything but `child`, which repeats a spawn.
-pub fn visible_edges(projection: &Projection) -> Vec<&Edge> {
-    projection.sorted_edges().into_iter().filter(|e| e.kind != "child").collect()
+pub fn visible_edges<'a>(graph: &Graph<'a>) -> Vec<&'a Edge> {
+    graph.sorted_edges().into_iter().filter(|e| e.kind != "child").collect()
 }
 
-pub fn build(projection: &Projection, overlay: &Overlay, settings: &Settings) -> Model {
-    let nodes = &projection.nodes;
-    let edges = visible_edges(projection);
+pub fn build(graph: Graph, overlay: &Overlay, settings: &Settings) -> Model {
+    let nodes = graph.nodes;
+    let edges = visible_edges(&graph);
     let active = |id: &str| ACTIVE.contains(&status(&nodes[id], overlay));
     let with_ancestors = |set: &mut HashSet<String>| {
         let start: Vec<String> = set.iter().cloned().collect();
@@ -155,7 +155,7 @@ pub fn build(projection: &Projection, overlay: &Overlay, settings: &Settings) ->
         Filter::Connected => {
             let mut connected = HashSet::new();
             for n in nodes.values() {
-                if let Some(parent) = n.parent_instance_id.as_ref().filter(|p| nodes.contains_key(*p)) {
+                if let Some(parent) = n.parent_instance_id.as_ref().filter(|p| nodes.contains_key(p)) {
                     connected.insert(n.id.clone());
                     connected.insert(parent.clone());
                 }

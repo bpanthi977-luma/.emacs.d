@@ -4,6 +4,7 @@ mod liveness;
 mod project;
 mod store;
 mod text;
+mod versioned;
 mod view;
 
 use std::path::PathBuf;
@@ -58,14 +59,12 @@ fn render_text(store: &store::Store, at: Option<&str>) -> String {
                 eprintln!("agent-graph: invalid --at {at}");
                 std::process::exit(2)
             });
-            let mut cursor = store::Cursor::default();
-            cursor.seek(store, store.count_until(&at));
-            text::format(&cursor.projection, &Default::default(), Some(&at))
+            text::format(store.live.at(store.count_until(&at)), &Default::default(), Some(&at))
         }
         None => {
             let now = chrono::Utc::now().timestamp_millis();
             let overlay = liveness::reconcile(&store.live, now, &mut liveness::SystemProbe::new());
-            text::format(&store.live, &overlay, None)
+            text::format(store.live.now(), &overlay, None)
         }
     }
 }
@@ -78,21 +77,34 @@ fn bench(root: PathBuf) {
     let read = t.elapsed();
     let count = new.len();
     let t = Instant::now();
-    store.merge(new, errors);
+    store.merge(new, errors, &outbox);
     println!("read+parse {} files: {:?}; {} events; merge+replay {:?}", files.len(), read, count, t.elapsed());
+    println!(
+        "{} nodes, {} edges, {} changes, {} versions",
+        store.live.nodes.len(),
+        store.live.edges.len(),
+        store.changes.len(),
+        store.live.version_count()
+    );
     let t = Instant::now();
     store.scan(&mut outbox);
     println!("rescan with nothing new: {:?}", t.elapsed());
-    let t = Instant::now();
-    let mut cursor = store::Cursor::default();
-    cursor.seek(&store, store.events.len());
-    println!(
-        "full replay: {:?} ({} nodes, {} edges, {} changes)",
-        t.elapsed(),
-        cursor.projection.nodes.len(),
-        cursor.projection.edges.len(),
-        store.changes.len()
-    );
+    for fraction in [0.1, 0.5, 0.9, 1.0] {
+        let upto = (store.events.len() as f64 * fraction) as usize;
+        let t = Instant::now();
+        let graph = store.live.at(upto);
+        let model = view::model::build(graph, &Default::default(), &Default::default());
+        let default = t.elapsed();
+        let t = Instant::now();
+        let all = view::model::Settings { filter: Some(view::model::Filter::All), ..Default::default() };
+        let everything = view::model::build(graph, &Default::default(), &all);
+        println!(
+            "graph at {fraction}: default view {default:?} ({} items), all agents {:?} ({} items)",
+            model.items.len(),
+            t.elapsed(),
+            everything.items.len()
+        );
+    }
     let t = Instant::now();
     let now = chrono::Utc::now().timestamp_millis();
     let overlay = liveness::reconcile(&store.live, now, &mut liveness::SystemProbe::new());
@@ -107,9 +119,13 @@ fn bench(root: PathBuf) {
 /// overlay: the same answer for the same journals, which is what producer
 /// tests compare against.
 fn json(root: PathBuf, at: Option<&str>) {
-    use serde_json::{Map, Value, json};
     let (mut store, mut outbox) = (store::Store::new(), store::Outbox::new(root));
     store.scan(&mut outbox);
+    print_json(&store, at);
+}
+
+fn print_json(store: &store::Store, at: Option<&str>) {
+    use serde_json::{Map, Value, json};
     let upto = match at {
         Some(at) => match event::valid_time(&Value::String(at.into())) {
             Some(at) => store.count_until(&at),
@@ -120,9 +136,7 @@ fn json(root: PathBuf, at: Option<&str>) {
         },
         None => store.events.len(),
     };
-    let mut cursor = store::Cursor::default();
-    cursor.seek(&store, upto);
-    let p = &cursor.projection;
+    let p = store.live.at(upto);
     let mut nodes = Map::new();
     for n in p.nodes.values() {
         nodes.insert(
@@ -168,8 +182,7 @@ fn json(root: PathBuf, at: Option<&str>) {
         })
         .collect();
     let conflicts: Vec<Value> = p
-        .conflicts
-        .iter()
+        .conflicts()
         .map(|c| {
             json!({
                 "subject": c.subject, "field": c.field, "kept": c.kept, "ignored": c.ignored, "event_id": c.event_id,

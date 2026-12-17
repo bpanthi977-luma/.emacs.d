@@ -1,22 +1,21 @@
 //! The window: live topology and historical replay.
 //!
 //! The model (what is drawn) is rebuilt only when its source changes — a new
-//! ingest, a new liveness overlay, a new replayed moment — or when a view
-//! setting does; the canvas then only paints it.  Nothing here waits on a
-//! network or a replay: ingestion and history run on their own threads.
+//! ingest, a new liveness overlay, a new moment — or when a view setting
+//! does; the canvas then only paints it.  Ingestion runs on its own thread;
+//! a past moment is read off the replay's versions, so it needs no thread.
 
 use super::canvas::{Action, Canvas, Pick, short};
-use super::history::History;
 use super::model::{self, DrawEdge, Filter, GROUP_STEP, Item, Model, Settings, build, status_summary, visible_edges};
 use super::theme::Theme;
-use crate::event::{EventRef, parse_time};
+use crate::event::parse_time;
 use crate::live::Handle;
 use crate::liveness::Overlay;
-use crate::project::{Node, Projection};
+use crate::project::Node;
+use crate::store::Stamp;
 use chrono::{Local, TimeZone};
 use egui::{Align, Layout, RichText, Sense, Stroke, Vec2};
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::time::Instant;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -46,7 +45,8 @@ struct Play {
 #[derive(Clone, Copy, PartialEq)]
 enum Source {
     Live(u64),
-    Past(u64),
+    /// The store's revision and the moment shown.
+    Past(u64, i64),
 }
 
 #[derive(Default)]
@@ -74,7 +74,6 @@ struct Ticks {
 
 pub struct App {
     shared: Handle,
-    history: History,
     settings: Settings,
     show_all: bool,
     model: Model,
@@ -146,10 +145,9 @@ fn agent_rows(n: &Node, overlay: &Overlay) -> Vec<(&'static str, String)> {
 }
 
 impl App {
-    pub fn new(shared: Handle, history: History) -> App {
+    pub fn new(shared: Handle) -> App {
         App {
             shared,
-            history,
             settings: Settings::default(),
             show_all: true,
             model: Model::default(),
@@ -173,10 +171,11 @@ impl App {
     }
 
     fn source(&self) -> Option<Source> {
-        match self.at {
-            None => Some(Source::Live(self.shared.lock().unwrap().revision)),
-            Some(_) => self.history.latest.lock().unwrap().as_ref().map(|r| Source::Past(r.generation)),
-        }
+        let revision = self.shared.lock().unwrap().revision;
+        Some(match self.at {
+            None => Source::Live(revision),
+            Some(at) => Source::Past(revision, at),
+        })
     }
 
     /// Rebuild the model and panels when their source or settings changed.
@@ -186,16 +185,14 @@ impl App {
         if !(source_changed || self.model_dirty || self.panels_dirty) {
             return;
         }
-        let past: Option<(Arc<Projection>, usize)> = match self.at {
-            Some(_) => self.history.latest.lock().unwrap().as_ref().map(|r| (r.projection.clone(), r.upto)),
-            None => None,
-        };
         let shared = self.shared.lock().unwrap();
         let empty = Overlay::new();
-        let (projection, overlay, upto): (&Projection, &Overlay, usize) = match &past {
-            Some((p, upto)) => (p, &empty, *upto),
-            None => (&shared.store.live, &shared.overlay, shared.store.events.len()),
+        // Liveness is about now, so the past is shown without it.
+        let (overlay, upto) = match self.at {
+            Some(at) => (&empty, shared.store.count_until_ms(at)),
+            None => (&shared.overlay, shared.store.events.len()),
         };
+        let projection = shared.store.live.at(upto);
         if self.settings.selected.as_ref().is_some_and(|id| !projection.nodes.contains_key(id)) {
             self.settings.selected = None;
         }
@@ -223,7 +220,7 @@ impl App {
             panels.detail = agent_rows(n, overlay);
         }
         let selected = self.settings.selected.as_deref();
-        let edges = visible_edges(p);
+        let edges = visible_edges(&p);
         panels.relations = edges
             .iter()
             .filter(|e| selected.is_none_or(|s| e.from.as_deref() == Some(s) || e.to.as_deref() == Some(s)))
@@ -240,7 +237,7 @@ impl App {
         panels.activity = shared.store.events[upto.saturating_sub(100)..upto]
             .iter()
             .rev()
-            .map(|e| (format!("{} · {}", e.kind.name(), e.agent), format!("{} · source sequence {}", e.at, e.seq)))
+            .map(|e| (format!("{} · {}", e.kind.name(), e.agent), format!("{} · source sequence {}", e.at(), e.seq)))
             .collect();
         for item in &self.model.items {
             if let Item::Group { parent: Some(parent), .. } = item {
@@ -270,10 +267,9 @@ impl App {
             .unwrap_or_else(|| id.chars().take(10).collect())
     }
 
-    fn describe(&self, event: &EventRef, more: usize) -> String {
-        let subject = event.payload.get("subject_instance_id").and_then(|s| s.as_str()).unwrap_or(&event.agent);
+    fn describe(&self, event: &Stamp, more: usize) -> String {
         let more = if more > 0 { format!(" (+{more} more)") } else { String::new() };
-        format!("{} · {}{more}", event.kind.name(), short(&self.name(subject), 24))
+        format!("{} · {}{more}", event.kind.name(), short(&self.name(&event.subject), 24))
     }
 
     /// Show the graph as it was at MS.
@@ -281,8 +277,6 @@ impl App {
         self.at = Some(ms);
         self.caption = caption;
         self.jump = local_input(ms);
-        let upto = self.shared.lock().unwrap().store.count_until_ms(ms);
-        self.history.seek(upto);
         self.panels_dirty = true;
     }
 
@@ -295,7 +289,7 @@ impl App {
     }
 
     /// The graph-changing events after (DIRECTION > 0) or before the moment.
-    fn neighbour_change(&self, direction: i32) -> Option<EventRef> {
+    fn neighbour_change(&self, direction: i32) -> Option<Stamp> {
         let shared = self.shared.lock().unwrap();
         let store = &shared.store;
         let latest = store.events.last()?.ms;
@@ -819,7 +813,7 @@ impl App {
         egui::Window::new("Problems").open(&mut open).default_size([640.0, 360.0]).show(ctx, |ui| {
             let shared = self.shared.lock().unwrap();
             egui::ScrollArea::vertical().show(ui, |ui| {
-                let conflicts = &shared.store.live.conflicts;
+                let conflicts: Vec<_> = shared.store.live.now().conflicts().collect();
                 if !conflicts.is_empty() {
                     ui.strong(format!("Identity conflicts ({}): the first value is kept", conflicts.len()));
                     for c in conflicts.iter().take(500) {

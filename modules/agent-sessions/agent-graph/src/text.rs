@@ -1,15 +1,14 @@
 //! The graph as indented text: each root and everything it started.
 
 use crate::liveness::Overlay;
-use crate::project::{Node, Projection};
+use crate::project::{Graph, Node};
 use std::collections::{HashMap, HashSet};
 
 pub fn status<'a>(node: &'a Node, overlay: &'a Overlay) -> &'a str {
     overlay.get(&node.id).map(|l| l.status.as_str()).unwrap_or(&node.status)
 }
 
-pub fn format(projection: &Projection, overlay: &Overlay, at: Option<&str>) -> String {
-    let p = projection;
+pub fn format(p: Graph, overlay: &Overlay, at: Option<&str>) -> String {
     let mut lines = vec![
         format!(
             "Agent graph — {} — {} nodes, {} relationships",
@@ -32,7 +31,7 @@ pub fn format(projection: &Projection, overlay: &Overlay, at: Option<&str>) -> S
     fn visit<'a>(
         id: &'a str,
         depth: usize,
-        p: &'a Projection,
+        p: &Graph<'a>,
         overlay: &Overlay,
         children: &HashMap<&str, Vec<&'a Node>>,
         visited: &mut HashSet<&'a str>,
@@ -57,13 +56,13 @@ pub fn format(projection: &Projection, overlay: &Overlay, at: Option<&str>) -> S
     }
     let roots = p.roots();
     for root in &roots {
-        visit(root, 0, p, overlay, &children, &mut visited, &mut lines);
+        visit(root, 0, &p, overlay, &children, &mut visited, &mut lines);
     }
     // Agents only reachable through a parent cycle.
     let mut rest: Vec<&Node> = p.nodes.values().filter(|n| !visited.contains(n.id.as_str())).collect();
     rest.sort_by(|a, b| a.first_seen_at.cmp(&b.first_seen_at).then_with(|| a.id.cmp(&b.id)));
     for n in rest {
-        visit(&n.id, 0, p, overlay, &children, &mut visited, &mut lines);
+        visit(&n.id, 0, &p, overlay, &children, &mut visited, &mut lines);
     }
     let other: Vec<_> = p.sorted_edges().into_iter().filter(|e| !["child", "spawn"].contains(&e.kind)).collect();
     if !other.is_empty() {

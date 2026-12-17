@@ -65,7 +65,7 @@ fn run(root: PathBuf, shared: Handle, wake: impl Fn()) {
             return false;
         }
         let mut shared = shared.lock().unwrap();
-        shared.store.merge(events, errors);
+        shared.store.merge(events, errors, outbox);
         shared.revision += 1;
         true
     };

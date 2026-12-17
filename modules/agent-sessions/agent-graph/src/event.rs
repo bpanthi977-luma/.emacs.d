@@ -3,7 +3,6 @@
 
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use serde_json::{Map, Value};
-use std::sync::Arc;
 
 pub const SCHEMA_VERSION: i64 = 1;
 
@@ -113,15 +112,15 @@ pub struct Event {
     /// Hash of the line it was read from: two copies of one (agent, seq)
     /// are the same event only if their lines are identical.
     pub print: u64,
+    /// Where its line starts: the outbox file's number and the byte offset.
+    pub origin: (u32, u64),
 }
-
-pub type EventRef = Arc<Event>;
 
 impl Event {
     /// Replay order: time, then writer, then the writer's own sequence.  A
     /// total order, so every reader replays the same history the same way.
-    pub fn key(&self) -> (&str, &str, i64) {
-        (&self.at, &self.agent, self.seq)
+    pub fn key(&self) -> (i64, &str, i64) {
+        (self.ms, &self.agent, self.seq)
     }
 }
 
@@ -224,7 +223,7 @@ pub fn validate(value: Value) -> Result<Event, String> {
         return Err("payload/envelope identity mismatch".into());
     }
     let ms = millis(&at);
-    Ok(Event { event_id, agent, seq, kind, at, ms, payload, print: 0 })
+    Ok(Event { event_id, agent, seq, kind, at, ms, payload, print: 0, origin: (0, 0) })
 }
 
 pub fn parse_line(line: &str) -> Result<Event, String> {

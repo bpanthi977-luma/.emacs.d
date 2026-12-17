@@ -2,7 +2,6 @@
 
 mod app;
 mod canvas;
-mod history;
 pub mod model;
 mod physics;
 mod theme;
@@ -31,12 +30,10 @@ pub fn run(root: PathBuf, controlled: bool) -> eframe::Result {
             let ctx = cc.egui_ctx.clone();
             let wake = ctx.clone();
             let shared = crate::live::start(root, move || wake.request_repaint());
-            let wake = ctx.clone();
-            let history = history::History::start(shared.clone(), move || wake.request_repaint());
             if controlled {
                 listen(ctx);
             }
-            Ok(Box::new(app::App::new(shared, history)))
+            Ok(Box::new(app::App::new(shared)))
         }),
     )
 }
