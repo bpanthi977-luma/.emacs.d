@@ -273,6 +273,13 @@ impl Store {
                 origin: event.origin,
             });
         }
+        // Lists grow by doubling; after a load, give the spare room back.
+        // Not after every small batch, which would reallocate them each time.
+        if count >= 10_000 {
+            self.events.shrink_to_fit();
+            self.changes.shrink_to_fit();
+            self.live.shrink_to_fit();
+        }
         self.revision += 1;
         count
     }

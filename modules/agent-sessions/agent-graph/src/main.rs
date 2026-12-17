@@ -140,13 +140,13 @@ fn print_json(store: &store::Store, at: Option<&str>) {
     let mut nodes = Map::new();
     for n in p.nodes.values() {
         nodes.insert(
-            n.id.clone(),
+            n.id.to_string(),
             json!({
                 "id": n.id, "root_trace_id": n.root_trace_id, "parent_instance_id": n.parent_instance_id,
                 "spawn_id": n.spawn_id, "runtime_type": n.runtime_type, "label": n.label, "role": n.role,
                 "status": n.status, "first_seen_at": n.first_seen_at, "last_event_at": n.last_event_at,
                 "heartbeat_at": n.heartbeat_at, "terminal_id": n.terminal_id, "session_id": n.session_id,
-                "cwd": n.cwd, "process": n.process, "model": n.model, "exit_reason": n.exit_reason,
+                "cwd": n.cwd, "process": n.process.as_deref(), "model": n.model.as_deref(), "exit_reason": n.exit_reason,
                 "explicit_spawn": n.explicit_spawn, "session_started": n.session_started,
                 "started_evidence": n.started_evidence, "agent_revision": n.agent_revision,
                 "resume_count": n.resume_count, "turns": n.turns, "turn_status": n.turn_status,
@@ -164,7 +164,7 @@ fn print_json(store: &store::Store, at: Option<&str>) {
                 "child_instance_id": e.child_instance_id, "root_trace_id": e.root_trace_id,
                 "terminal_id": e.terminal_id, "runtime_type": e.runtime_type, "spawner": e.spawner,
                 "tool_call_id": e.tool_call_id, "observed_by": e.observed_by, "evidence": e.evidence,
-                "exit_code": e.exit_code, "target_descriptor": e.target_descriptor, "from_kind": e.from_kind,
+                "exit_code": e.exit_code, "target_descriptor": e.target_descriptor.as_deref(), "from_kind": e.from_kind,
                 "to_kind": e.to_kind, "subject": e.subject, "message_type": e.message_type,
             })
         })

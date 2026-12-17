@@ -5,7 +5,7 @@ use crate::project::{Graph, Node};
 use std::collections::{HashMap, HashSet};
 
 pub fn status<'a>(node: &'a Node, overlay: &'a Overlay) -> &'a str {
-    overlay.get(&node.id).map(|l| l.status.as_str()).unwrap_or(&node.status)
+    overlay.get(node.id.as_str()).map(|l| l.status.as_str()).unwrap_or(node.status)
 }
 
 pub fn format(p: Graph, overlay: &Overlay, at: Option<&str>) -> String {

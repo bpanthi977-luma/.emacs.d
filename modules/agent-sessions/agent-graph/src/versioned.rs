@@ -98,6 +98,14 @@ impl<T: Clone> Versioned<T> {
         });
     }
 
+    /// Give back the room the version lists grew into, after a large batch.
+    pub fn shrink_to_fit(&mut self) {
+        for versions in self.map.values_mut() {
+            versions.shrink_to_fit();
+        }
+        self.map.shrink_to_fit();
+    }
+
     /// How many versions are kept, for measuring.
     pub fn version_count(&self) -> usize {
         self.map.values().map(Vec::len).sum()

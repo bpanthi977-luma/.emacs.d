@@ -3,6 +3,83 @@
 
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use serde_json::{Map, Value};
+use std::borrow::Borrow;
+use std::fmt;
+use std::ops::Deref;
+use std::sync::Arc;
+
+/// Immutable shared text.  The replay keeps many versions of each agent and
+/// relationship; text in them is shared by every version that holds it,
+/// and an event's time by everything the event touched.
+#[derive(Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Text(Arc<str>);
+
+impl Text {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+impl Deref for Text {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+impl AsRef<str> for Text {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+impl Borrow<str> for Text {
+    fn borrow(&self) -> &str {
+        &self.0
+    }
+}
+impl fmt::Display for Text {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl fmt::Debug for Text {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::Debug::fmt(&*self.0, f)
+    }
+}
+impl From<&str> for Text {
+    fn from(s: &str) -> Text {
+        Text(Arc::from(s))
+    }
+}
+impl From<String> for Text {
+    fn from(s: String) -> Text {
+        Text(Arc::from(s))
+    }
+}
+impl serde::Serialize for Text {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0)
+    }
+}
+impl From<&Text> for Value {
+    fn from(t: &Text) -> Value {
+        Value::String(t.to_string())
+    }
+}
+impl PartialEq<str> for Text {
+    fn eq(&self, other: &str) -> bool {
+        &*self.0 == other
+    }
+}
+impl PartialEq<&str> for Text {
+    fn eq(&self, other: &&str) -> bool {
+        &*self.0 == *other
+    }
+}
+impl PartialEq<String> for Text {
+    fn eq(&self, other: &String) -> bool {
+        *self.0 == **other
+    }
+}
 
 pub const SCHEMA_VERSION: i64 = 1;
 
@@ -105,7 +182,7 @@ pub struct Event {
     pub seq: i64,
     pub kind: Kind,
     /// Normalized to `YYYY-MM-DDTHH:MM:SS.mmmZ`, so string order is time order.
-    pub at: String,
+    pub at: Text,
     /// `at` in milliseconds since the epoch.
     pub ms: i64,
     pub payload: Map<String, Value>,
@@ -223,6 +300,7 @@ pub fn validate(value: Value) -> Result<Event, String> {
         return Err("payload/envelope identity mismatch".into());
     }
     let ms = millis(&at);
+    let at = Text::from(at);
     Ok(Event { event_id, agent, seq, kind, at, ms, payload, print: 0, origin: (0, 0) })
 }
 

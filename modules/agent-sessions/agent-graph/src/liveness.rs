@@ -4,7 +4,7 @@
 //! is still there.  The check is an overlay on the projection, never written
 //! into it, and only the live graph gets it: the past cannot be probed.
 
-use crate::event::{millis, parse_time};
+use crate::event::{Text, millis, parse_time};
 use crate::project::Projection;
 use chrono::{Local, NaiveDateTime, TimeZone};
 use serde_json::Value;
@@ -67,15 +67,15 @@ pub fn reconcile(projection: &Projection, now: i64, probe: &mut dyn Probe) -> Ov
     let host = probe.host();
     let mut overlay = Overlay::new();
     for n in projection.nodes.values() {
-        let mut live = Liveness { status: n.status.clone(), previous_status: None, evidence: None };
+        let mut live = Liveness { status: n.status.to_string(), previous_status: None, evidence: None };
         if n.status == "starting" && !n.session_started && now - millis(&n.first_seen_at) > QUIET_MS {
             live = Liveness {
                 status: "stale".into(),
-                previous_status: Some(n.status.clone()),
+                previous_status: Some(n.status.to_string()),
                 evidence: Some("launch_observation_stale".into()),
             };
         }
-        if ["idle", "running", "error", "aborted"].contains(&n.status.as_str()) {
+        if ["idle", "running", "error", "aborted"].contains(&n.status) {
             let process = n.process.as_ref();
             let pid = process.and_then(|p| p.get("pid")).and_then(Value::as_u64).filter(|&p| p > 0);
             let start = process.and_then(|p| p.get("start_time")).and_then(Value::as_str);
@@ -101,7 +101,7 @@ pub fn reconcile(projection: &Projection, now: i64, probe: &mut dyn Probe) -> Ov
                         .and_then(|p| p.get("observed_at"))
                         .and_then(Value::as_str)
                         .filter(|s| parse_time(s).is_some())
-                        .map(str::to_string)
+                        .map(Text::from)
                 })
                 .unwrap_or_else(|| n.last_event_at.clone());
             if now - millis(&heartbeat) > QUIET_MS && live.evidence.as_deref() != Some("pid_start_match") {
@@ -110,7 +110,7 @@ pub fn reconcile(projection: &Projection, now: i64, probe: &mut dyn Probe) -> Ov
             }
         }
         if live.status != n.status || live.evidence.is_some() {
-            overlay.insert(n.id.clone(), live);
+            overlay.insert(n.id.to_string(), live);
         }
     }
     overlay

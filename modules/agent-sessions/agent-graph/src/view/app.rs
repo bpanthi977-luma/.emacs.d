@@ -8,7 +8,7 @@
 use super::canvas::{Action, Canvas, Pick, short};
 use super::model::{self, DrawEdge, Filter, GROUP_STEP, Item, Model, Settings, build, status_summary, visible_edges};
 use super::theme::Theme;
-use crate::event::parse_time;
+use crate::event::{Text, parse_time};
 use crate::live::Handle;
 use crate::liveness::Overlay;
 use crate::project::Node;
@@ -108,7 +108,7 @@ fn local_input(ms: i64) -> String {
 }
 
 fn agent_rows(n: &Node, overlay: &Overlay) -> Vec<(&'static str, String)> {
-    let live = overlay.get(&n.id);
+    let live = overlay.get(n.id.as_str());
     let model = n.model.as_ref().and_then(|m| {
         let id = m.get("id")?.as_str()?;
         let provider = m.get("provider").and_then(|p| p.as_str()).unwrap_or("");
@@ -121,24 +121,25 @@ fn agent_rows(n: &Node, overlay: &Overlay) -> Vec<(&'static str, String)> {
             None => pid.to_string(),
         })
     });
+    let text = |t: &Option<Text>| t.as_ref().map(Text::to_string);
     let rows: Vec<(&'static str, Option<String>)> = vec![
         ("Status", Some(model::status(n, overlay).to_string())),
-        ("Root trace", n.root_trace_id.clone()),
-        ("Parent", Some(n.parent_instance_id.clone().unwrap_or_else(|| "—".into()))),
-        ("Spawn", n.spawn_id.clone()),
-        ("Runtime", Some(n.runtime_type.clone())),
-        ("Role", Some(n.role.clone())),
-        ("Terminal", n.terminal_id.clone()),
-        ("Conversation", n.session_id.clone()),
-        ("Working directory", n.cwd.clone()),
+        ("Root trace", text(&n.root_trace_id)),
+        ("Parent", Some(text(&n.parent_instance_id).unwrap_or_else(|| "—".into()))),
+        ("Spawn", text(&n.spawn_id)),
+        ("Runtime", Some(n.runtime_type.to_string())),
+        ("Role", Some(n.role.to_string())),
+        ("Terminal", text(&n.terminal_id)),
+        ("Conversation", text(&n.session_id)),
+        ("Working directory", text(&n.cwd)),
         ("Model", model),
         ("Process", process),
         ("Turns", (n.turns > 0).then(|| n.turns.to_string())),
         ("Tool calls", (n.tool_calls > 0).then(|| n.tool_calls.to_string())),
-        ("First observed", Some(n.first_seen_at.clone())),
-        ("Last event", Some(n.last_event_at.clone())),
-        ("Heartbeat", n.heartbeat_at.clone()),
-        ("Ended", n.exit_reason.clone()),
+        ("First observed", Some(n.first_seen_at.to_string())),
+        ("Last event", Some(n.last_event_at.to_string())),
+        ("Heartbeat", text(&n.heartbeat_at)),
+        ("Ended", text(&n.exit_reason)),
         ("Liveness evidence", live.and_then(|l| l.evidence.clone())),
     ];
     rows.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).collect()
@@ -230,7 +231,10 @@ impl App {
                 (
                     format!("{} · {}", e.kind, e.status),
                     format!("{} → {}", e.from.as_deref().unwrap_or("?"), e.to.as_deref().unwrap_or("?")),
-                    e.subject.clone().or_else(|| e.tool_call_id.as_ref().map(|t| format!("tool {t}"))),
+                    e.subject
+                        .as_ref()
+                        .map(Text::to_string)
+                        .or_else(|| e.tool_call_id.as_ref().map(|t| format!("tool {t}"))),
                 )
             })
             .collect();
@@ -241,8 +245,11 @@ impl App {
             .collect();
         for item in &self.model.items {
             if let Item::Group { parent: Some(parent), .. } = item {
-                let label =
-                    p.nodes.get(parent).map(|n| n.label.clone()).unwrap_or_else(|| parent.chars().take(10).collect());
+                let label = p
+                    .nodes
+                    .get(parent)
+                    .map(|n| n.label.to_string())
+                    .unwrap_or_else(|| parent.chars().take(10).collect());
                 panels.names.insert(parent.clone(), label);
             }
         }
@@ -263,7 +270,7 @@ impl App {
             .live
             .nodes
             .get(id)
-            .map(|n| n.label.clone())
+            .map(|n| n.label.to_string())
             .unwrap_or_else(|| id.chars().take(10).collect())
     }
 
@@ -679,14 +686,14 @@ impl App {
                 if let Some(n) = edge.count {
                     rows.push(("Count", n.to_string()));
                 } else {
-                    rows.push(("Status", edge.status.clone()));
+                    rows.push(("Status", edge.status.to_string()));
                 }
                 rows.push(("From", edge.from.clone()));
                 rows.push(("To", edge.to.clone()));
-                rows.extend(edge.tool_call_id.clone().map(|t| ("Tool call", t)));
-                rows.extend(edge.subject.clone().map(|s| ("Subject", s)));
-                rows.push(("First observed", edge.first_at.clone()));
-                rows.push(("Last observed", edge.last_at.clone()));
+                rows.extend(edge.tool_call_id.as_ref().map(|t| ("Tool call", t.to_string())));
+                rows.extend(edge.subject.as_ref().map(|s| ("Subject", s.to_string())));
+                rows.push(("First observed", edge.first_at.to_string()));
+                rows.push(("Last observed", edge.last_at.to_string()));
                 details(ui, &rows, theme);
             } else if self.settings.selected.is_some() && !self.panels.detail.is_empty() {
                 let label = self

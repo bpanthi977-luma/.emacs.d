@@ -11,6 +11,7 @@
 //! - An edge to a folded agent is drawn to its group, and parallel edges of
 //!   one kind between the same two nodes merge into one with a count.
 
+use crate::event::Text;
 use crate::liveness::Overlay;
 use crate::project::{Edge, Graph, Node};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -82,13 +83,13 @@ pub struct DrawEdge {
     pub kind: &'static str,
     pub from: String,
     pub to: String,
-    pub status: String,
+    pub status: &'static str,
     /// Set when several edges merged into one between groups.
     pub count: Option<usize>,
-    pub subject: Option<String>,
-    pub tool_call_id: Option<String>,
-    pub first_at: String,
-    pub last_at: String,
+    pub subject: Option<Text>,
+    pub tool_call_id: Option<Text>,
+    pub first_at: Text,
+    pub last_at: Text,
 }
 
 #[derive(Clone, Debug)]
@@ -113,17 +114,17 @@ pub struct Model {
 }
 
 pub fn status<'a>(node: &'a Node, overlay: &'a Overlay) -> &'a str {
-    overlay.get(&node.id).map(|l| l.status.as_str()).unwrap_or(&node.status)
+    overlay.get(node.id.as_str()).map(|l| l.status.as_str()).unwrap_or(node.status)
 }
 
 fn view(node: &Node, overlay: &Overlay) -> AgentView {
     AgentView {
-        id: node.id.clone(),
-        label: node.label.clone(),
+        id: node.id.to_string(),
+        label: node.label.to_string(),
         status: status(node, overlay).to_string(),
-        runtime_type: node.runtime_type.clone(),
-        parent: node.parent_instance_id.clone(),
-        last_event_at: node.last_event_at.clone(),
+        runtime_type: node.runtime_type.to_string(),
+        parent: node.parent_instance_id.as_ref().map(Text::to_string),
+        last_event_at: node.last_event_at.to_string(),
     }
 }
 
@@ -139,9 +140,10 @@ pub fn build(graph: Graph, overlay: &Overlay, settings: &Settings) -> Model {
     let with_ancestors = |set: &mut HashSet<String>| {
         let start: Vec<String> = set.iter().cloned().collect();
         for id in start {
-            let mut parent = nodes.get(&id).and_then(|n| n.parent_instance_id.clone());
+            let parent_of = |id: &str| nodes.get(id).and_then(|n| n.parent_instance_id.as_ref().map(Text::to_string));
+            let mut parent = parent_of(&id);
             while let Some(p) = parent.filter(|p| nodes.contains_key(p) && !set.contains(p)) {
-                parent = nodes[&p].parent_instance_id.clone();
+                parent = parent_of(&p);
                 set.insert(p);
             }
         }
@@ -156,21 +158,21 @@ pub fn build(graph: Graph, overlay: &Overlay, settings: &Settings) -> Model {
             let mut connected = HashSet::new();
             for n in nodes.values() {
                 if let Some(parent) = n.parent_instance_id.as_ref().filter(|p| nodes.contains_key(p)) {
-                    connected.insert(n.id.clone());
-                    connected.insert(parent.clone());
+                    connected.insert(n.id.to_string());
+                    connected.insert(parent.to_string());
                 }
             }
             for e in &edges {
                 for end in [&e.from, &e.to].into_iter().flatten() {
                     if nodes.contains_key(end) {
-                        connected.insert(end.clone());
+                        connected.insert(end.to_string());
                     }
                 }
             }
             nodes
                 .values()
-                .filter(|n| status(n, overlay) != "stopped" || connected.contains(&n.id))
-                .map(|n| n.id.clone())
+                .filter(|n| status(n, overlay) != "stopped" || connected.contains(n.id.as_str()))
+                .map(|n| n.id.to_string())
                 .collect()
         }
         Filter::All => nodes.keys().cloned().collect(),
@@ -202,8 +204,8 @@ pub fn build(graph: Graph, overlay: &Overlay, settings: &Settings) -> Model {
     let mut roots = Vec::new();
     for id in &shown {
         let n = &nodes[id];
-        match n.parent_instance_id.as_ref().filter(|p| *p != id && shown.contains(*p)) {
-            Some(parent) => children.entry(parent.clone()).or_default().push(view(n, overlay)),
+        match n.parent_instance_id.as_ref().filter(|p| *p != id && shown.contains(p.as_str())) {
+            Some(parent) => children.entry(parent.to_string()).or_default().push(view(n, overlay)),
             None => roots.push(view(n, overlay)),
         }
     }
@@ -223,20 +225,21 @@ pub fn build(graph: Graph, overlay: &Overlay, settings: &Settings) -> Model {
     let mut drawn = Vec::new();
     let mut merged: HashMap<String, usize> = HashMap::new();
     for e in &edges {
-        let (Some(from), Some(to)) = (e.from.as_ref().and_then(|f| rep.get(f)), e.to.as_ref().and_then(|t| rep.get(t)))
+        let (Some(from), Some(to)) =
+            (e.from.as_ref().and_then(|f| rep.get(f.as_str())), e.to.as_ref().and_then(|t| rep.get(t.as_str())))
         else {
             continue;
         };
         if from == to {
             continue;
         }
-        if Some(from) == e.from.as_ref() && Some(to) == e.to.as_ref() {
+        if e.from.as_deref() == Some(from.as_str()) && e.to.as_deref() == Some(to.as_str()) {
             drawn.push(DrawEdge {
                 key: e.key(),
                 kind: e.kind,
                 from: from.clone(),
                 to: to.clone(),
-                status: e.status.clone(),
+                status: e.status,
                 count: None,
                 subject: e.subject.clone(),
                 tool_call_id: e.tool_call_id.clone(),
@@ -252,7 +255,7 @@ pub fn build(graph: Graph, overlay: &Overlay, settings: &Settings) -> Model {
                 kind: e.kind,
                 from: from.clone(),
                 to: to.clone(),
-                status: e.status.clone(),
+                status: e.status,
                 count: Some(0),
                 subject: None,
                 tool_call_id: None,

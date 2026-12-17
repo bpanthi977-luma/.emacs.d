@@ -7,7 +7,7 @@
 //! `versioned`), so the graph after any prefix of the replay is read off
 //! those versions (`Projection::at`), never replayed again.
 
-use crate::event::{Event, Kind, truthy, valid_id};
+use crate::event::{Event, Kind, Text, truthy, valid_id};
 use crate::versioned::{At, Versioned};
 use serde_json::{Map, Value};
 use std::ops::Deref;
@@ -26,37 +26,37 @@ pub fn is_control_writer(id: &str) -> bool {
 #[derive(Clone, Debug, Default)]
 pub struct Node {
     core: Arc<NodeCore>,
-    pub status: String,
-    pub last_event_at: String,
-    pub heartbeat_at: Option<String>,
-    pub exit_reason: Option<String>,
-    pub session_started: bool,
-    pub resume_count: u32,
+    pub status: &'static str,
+    pub last_event_at: Text,
+    pub heartbeat_at: Option<Text>,
     pub turns: u32,
-    pub turn_status: Option<String>,
-    pub previous_status: Option<String>,
+    pub turn_status: Option<Text>,
     pub tool_calls: u32,
     pub retries: u32,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct NodeCore {
-    pub id: String,
-    pub root_trace_id: Option<String>,
-    pub parent_instance_id: Option<String>,
-    pub spawn_id: Option<String>,
-    pub runtime_type: String,
-    pub label: String,
-    pub role: String,
-    pub first_seen_at: String,
-    pub terminal_id: Option<String>,
-    pub session_id: Option<String>,
-    pub cwd: Option<String>,
-    pub process: Option<Map<String, Value>>,
-    pub model: Option<Map<String, Value>>,
+    pub id: Text,
+    pub root_trace_id: Option<Text>,
+    pub parent_instance_id: Option<Text>,
+    pub spawn_id: Option<Text>,
+    pub runtime_type: Text,
+    pub label: Text,
+    pub role: Text,
+    pub first_seen_at: Text,
+    pub terminal_id: Option<Text>,
+    pub session_id: Option<Text>,
+    pub cwd: Option<Text>,
+    pub process: Option<Arc<Map<String, Value>>>,
+    pub model: Option<Arc<Map<String, Value>>>,
     pub explicit_spawn: bool,
-    pub started_evidence: Option<String>,
-    pub agent_revision: Option<String>,
+    pub started_evidence: Option<Text>,
+    pub agent_revision: Option<Text>,
+    pub exit_reason: Option<Text>,
+    pub previous_status: Option<&'static str>,
+    pub session_started: bool,
+    pub resume_count: u32,
     pub conflicts: Vec<Conflict>,
 }
 
@@ -79,18 +79,18 @@ macro_rules! set_core {
 }
 
 impl Node {
-    fn blank(id: &str, at: &str) -> Node {
+    fn blank(id: &Text, at: &Text) -> Node {
         Node {
             core: Arc::new(NodeCore {
-                id: id.to_string(),
+                id: id.clone(),
                 runtime_type: "unknown".into(),
-                label: id.chars().take(10).collect(),
+                label: id.chars().take(10).collect::<String>().into(),
                 role: "unknown".into(),
-                first_seen_at: at.to_string(),
+                first_seen_at: at.clone(),
                 ..NodeCore::default()
             }),
-            status: "unknown".into(),
-            last_event_at: at.to_string(),
+            status: "unknown",
+            last_event_at: at.clone(),
             ..Node::default()
         }
     }
@@ -110,8 +110,8 @@ impl Node {
 #[derive(Clone, Debug, Default)]
 pub struct Edge {
     core: Arc<EdgeCore>,
-    pub status: String,
-    pub last_at: String,
+    pub status: &'static str,
+    pub last_at: Text,
 }
 
 impl Deref for Edge {
@@ -125,26 +125,26 @@ impl Deref for Edge {
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default)]
 pub struct EdgeCore {
-    pub id: String,
+    pub id: Text,
     pub kind: &'static str,
-    pub first_at: String,
-    pub from: Option<String>,
-    pub to: Option<String>,
-    pub parent_instance_id: Option<String>,
-    pub child_instance_id: Option<String>,
-    pub root_trace_id: Option<String>,
-    pub terminal_id: Option<String>,
-    pub runtime_type: Option<String>,
-    pub spawner: Option<String>,
-    pub tool_call_id: Option<String>,
-    pub observed_by: Option<String>,
-    pub evidence: Option<String>,
+    pub first_at: Text,
+    pub from: Option<Text>,
+    pub to: Option<Text>,
+    pub parent_instance_id: Option<Text>,
+    pub child_instance_id: Option<Text>,
+    pub root_trace_id: Option<Text>,
+    pub terminal_id: Option<Text>,
+    pub runtime_type: Option<Text>,
+    pub spawner: Option<Text>,
+    pub tool_call_id: Option<Text>,
+    pub observed_by: Option<Text>,
+    pub evidence: Option<Text>,
     pub exit_code: Option<Value>,
-    pub target_descriptor: Option<Map<String, Value>>,
-    pub from_kind: Option<String>,
-    pub to_kind: Option<String>,
-    pub subject: Option<String>,
-    pub message_type: Option<String>,
+    pub target_descriptor: Option<Arc<Map<String, Value>>>,
+    pub from_kind: Option<Text>,
+    pub to_kind: Option<Text>,
+    pub subject: Option<Text>,
+    pub message_type: Option<Text>,
 }
 
 impl Edge {
@@ -163,43 +163,43 @@ pub fn edge_key(kind: &str, id: &str) -> String {
 #[derive(Clone, Debug)]
 pub struct Conflict {
     /// "node" or "edge" and its id.
-    pub subject: String,
+    pub subject: Text,
     pub field: &'static str,
-    pub kept: String,
-    pub ignored: String,
-    pub event_id: String,
+    pub kept: Text,
+    pub ignored: Text,
+    pub event_id: Text,
 }
 
 /// Kept whole as the producer recorded it, though not every field is drawn.
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct Spawn {
-    pub id: String,
-    pub from: Option<String>,
-    pub to: String,
-    pub tool_call_id: Option<String>,
-    pub requested_at: String,
+    pub id: Text,
+    pub from: Option<Text>,
+    pub to: Text,
+    pub tool_call_id: Option<Text>,
+    pub requested_at: Text,
     pub status: &'static str,
     pub exit_code: Option<Value>,
-    pub finished_at: Option<String>,
+    pub finished_at: Option<Text>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Party {
-    pub kind: String,
-    pub id: String,
-    pub evidence: Option<String>,
+    pub kind: Text,
+    pub id: Text,
+    pub evidence: Option<Text>,
 }
 
 /// Kept whole as the producer recorded it, though not every field is drawn.
 #[allow(dead_code)]
 #[derive(Clone, Debug)]
 pub struct Message {
-    pub id: String,
+    pub id: Text,
     pub from: Party,
     pub to: Party,
-    pub subject: Option<String>,
-    pub first_event_at: String,
+    pub subject: Option<Text>,
+    pub first_event_at: Text,
     pub status: &'static str,
 }
 
@@ -207,40 +207,40 @@ pub struct Message {
 /// absent or null value did in the original replay.
 #[derive(Default)]
 struct NodeFields {
-    root_trace_id: Option<String>,
-    parent_instance_id: Option<String>,
-    spawn_id: Option<String>,
-    terminal_id: Option<String>,
-    session_id: Option<String>,
-    runtime_type: Option<String>,
-    role: Option<String>,
-    label: Option<String>,
-    cwd: Option<String>,
-    process: Option<Map<String, Value>>,
-    model: Option<Map<String, Value>>,
-    agent_revision: Option<String>,
+    root_trace_id: Option<Text>,
+    parent_instance_id: Option<Text>,
+    spawn_id: Option<Text>,
+    terminal_id: Option<Text>,
+    session_id: Option<Text>,
+    runtime_type: Option<Text>,
+    role: Option<Text>,
+    label: Option<Text>,
+    cwd: Option<Text>,
+    process: Option<Arc<Map<String, Value>>>,
+    model: Option<Arc<Map<String, Value>>>,
+    agent_revision: Option<Text>,
     explicit_spawn: Option<bool>,
 }
 
 #[derive(Default)]
 struct EdgeFields {
-    from: Option<String>,
-    to: Option<String>,
-    parent_instance_id: Option<String>,
-    child_instance_id: Option<String>,
-    root_trace_id: Option<String>,
-    runtime_type: Option<String>,
-    spawner: Option<String>,
-    tool_call_id: Option<String>,
-    observed_by: Option<String>,
-    evidence: Option<String>,
+    from: Option<Text>,
+    to: Option<Text>,
+    parent_instance_id: Option<Text>,
+    child_instance_id: Option<Text>,
+    root_trace_id: Option<Text>,
+    runtime_type: Option<Text>,
+    spawner: Option<Text>,
+    tool_call_id: Option<Text>,
+    observed_by: Option<Text>,
+    evidence: Option<Text>,
     exit_code: Option<Value>,
-    status: Option<String>,
-    target_descriptor: Option<Map<String, Value>>,
-    from_kind: Option<String>,
-    to_kind: Option<String>,
-    subject: Option<String>,
-    message_type: Option<String>,
+    status: Option<&'static str>,
+    target_descriptor: Option<Arc<Map<String, Value>>>,
+    from_kind: Option<Text>,
+    to_kind: Option<Text>,
+    subject: Option<Text>,
+    message_type: Option<Text>,
 }
 
 #[derive(Clone, Default)]
@@ -254,8 +254,8 @@ pub struct Projection {
     /// Who held a terminal or agent session at each moment of replay.  A mail
     /// endpoint or legacy coordinator named only by terminal resolves through
     /// these, and the result is labelled with that evidence, never identity.
-    terminals: Versioned<String>,
-    sessions: Versioned<String>,
+    terminals: Versioned<Text>,
+    sessions: Versioned<Text>,
     /// How many events have been applied; the next one is event `applied`.
     pub applied: usize,
     /// The events that named an invalid id, each of which got a fresh one.
@@ -274,24 +274,24 @@ pub struct Graph<'a> {
 
 #[derive(Clone, PartialEq)]
 enum Touched {
-    Node(String),
+    Node(Text),
     Edge(String),
 }
 
 #[derive(Clone, PartialEq)]
 enum Look {
     Node(u64),
-    Edge(Option<String>, Option<String>),
+    Edge(Option<Text>, Option<Text>),
 }
 
-fn text(value: Option<&Value>) -> Option<String> {
+fn text(value: Option<&Value>) -> Option<Text> {
     match value {
-        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::String(s)) if !s.is_empty() => Some(s.as_str().into()),
         _ => None,
     }
 }
-fn text_or(value: Option<&Value>, fallback: &str) -> String {
-    text(value).unwrap_or_else(|| fallback.to_string())
+fn text_or(value: Option<&Value>, fallback: &str) -> Text {
+    text(value).unwrap_or_else(|| fallback.into())
 }
 fn object(value: Option<&Value>) -> Map<String, Value> {
     match value {
@@ -299,9 +299,9 @@ fn object(value: Option<&Value>) -> Map<String, Value> {
         _ => Map::new(),
     }
 }
-fn valid(value: Option<&Value>) -> Option<String> {
+fn valid(value: Option<&Value>) -> Option<Text> {
     match value {
-        Some(Value::String(s)) if valid_id(s) => Some(s.clone()),
+        Some(Value::String(s)) if valid_id(s) => Some(s.as_str().into()),
         _ => None,
     }
 }
@@ -313,14 +313,14 @@ enum Claim {
     /// The value already held.
     Held,
     /// The first value: to be stored.
-    First(String),
+    First(Text),
 }
 
 /// Identity fields are first-writer-wins: a late delivery or a status update
 /// never claims a new parent.  The ignored value is kept as evidence.
 fn first_writer(
-    slot: &Option<String>,
-    value: Option<String>,
+    slot: &Option<Text>,
+    value: Option<Text>,
     field: &'static str,
     subject: &str,
     event: &Event,
@@ -330,11 +330,11 @@ fn first_writer(
     match slot {
         Some(kept) if *kept != value => {
             found.push(Conflict {
-                subject: subject.to_string(),
+                subject: subject.into(),
                 field,
                 kept: kept.clone(),
                 ignored: value,
-                event_id: event.event_id.clone(),
+                event_id: event.event_id.as_str().into(),
             });
             Claim::Refused
         }
@@ -431,6 +431,17 @@ impl Projection {
         self.applied = upto;
     }
 
+    /// Give back the room the histories grew into, after a large batch.
+    pub fn shrink_to_fit(&mut self) {
+        self.nodes.shrink_to_fit();
+        self.edges.shrink_to_fit();
+        self.spawns.shrink_to_fit();
+        self.messages.shrink_to_fit();
+        self.terminals.shrink_to_fit();
+        self.sessions.shrink_to_fit();
+        self.conflicts.shrink_to_fit();
+    }
+
     /// How many versions the history keeps, for measuring.
     pub fn version_count(&self) -> usize {
         self.nodes.version_count()
@@ -460,12 +471,12 @@ impl Projection {
     }
 
     /// Create or update a node; returns the id it was stored under.
-    fn node(&mut self, id: &str, event: &Event, fields: NodeFields) -> String {
-        let id = if valid_id(id) {
-            id.to_string()
+    fn node(&mut self, id: &str, event: &Event, fields: NodeFields) -> Text {
+        let id: Text = if valid_id(id) {
+            id.into()
         } else {
             self.invalid_ids.push(self.applied as u32);
-            format!("invalid-{}", self.invalid_ids.len())
+            format!("invalid-{}", self.invalid_ids.len()).into()
         };
         self.touch(|| Touched::Node(id.clone()));
         let n = self.nodes.get_or_insert_with(&id, || Node::blank(&id, &event.at));
@@ -523,8 +534,8 @@ impl Projection {
         id
     }
 
-    fn edge(&mut self, kind: &'static str, id: Option<String>, event: &Event, fields: EdgeFields) -> String {
-        let id = id.unwrap_or_else(|| "null".to_string());
+    fn edge(&mut self, kind: &'static str, id: Option<Text>, event: &Event, fields: EdgeFields) -> String {
+        let id = id.unwrap_or_else(|| "null".into());
         let key = edge_key(kind, &id);
         // The view never draws the child link that mirrors a spawn.
         if kind != "child" {
@@ -532,7 +543,7 @@ impl Projection {
         }
         let e = self.edges.get_or_insert_with(&key, || Edge {
             core: Arc::new(EdgeCore { id: id.clone(), kind, first_at: event.at.clone(), ..EdgeCore::default() }),
-            status: "recorded".into(),
+            status: "recorded",
             last_at: event.at.clone(),
         });
         let mut found = Vec::new();
@@ -560,19 +571,19 @@ impl Projection {
             e.last_at = event.at.clone();
         }
         e.status = match event.kind {
-            Kind::SpawnRequested => "requested".into(),
-            Kind::SpawnAttempted => "attempted".into(),
-            Kind::SpawnFinished => "finished".into(),
-            Kind::MailSent => "unread".into(),
-            Kind::MailRead => "read".into(),
-            _ => fields.status.unwrap_or_else(|| e.status.clone()),
+            Kind::SpawnRequested => "requested",
+            Kind::SpawnAttempted => "attempted",
+            Kind::SpawnFinished => "finished",
+            Kind::MailSent => "unread",
+            Kind::MailRead => "read",
+            _ => fields.status.unwrap_or(e.status),
         };
         let now = self.applied as u32;
         self.conflicts.extend(found.into_iter().map(|c| (now, c)));
         key
     }
 
-    fn resolve(&self, kind: &str, key: &str) -> Option<String> {
+    fn resolve(&self, kind: &str, key: &str) -> Option<Text> {
         match kind {
             "terminal" => self.terminals.get(key).cloned(),
             "session" => self.sessions.get(key).cloned(),
@@ -587,7 +598,7 @@ impl Projection {
             return Party { kind: "agent".into(), id, evidence: None };
         }
         let terminal = text(value.get("terminal_id"));
-        let kind = if terminal.is_some() { Some("terminal".to_string()) } else { text(value.get("kind")) };
+        let kind = if terminal.is_some() { Some("terminal".into()) } else { text(value.get("kind")) };
         let key = terminal.or_else(|| text(value.get("key")));
         match (kind, key) {
             (Some(kind), Some(key)) => match self.resolve(&kind, &key) {
@@ -603,7 +614,7 @@ impl Projection {
         // An agent's events are about itself.  A control-plane event is about
         // the agent its subject names, or (legacy spawns, mail) about none.
         let control = is_control_writer(&event.agent);
-        let id = if control { valid(p.get("subject_instance_id")) } else { Some(event.agent.clone()) };
+        let id = if control { valid(p.get("subject_instance_id")) } else { Some(event.agent.as_str().into()) };
         if id.is_none() && !SUBJECTLESS.contains(&event.kind) {
             return;
         }
@@ -631,8 +642,8 @@ impl Projection {
                         terminal_id: text(p.get("terminal_id")),
                         session_id: text(p.get("session_id")),
                         cwd: text(p.get("cwd")),
-                        process: Some(object(p.get("process"))),
-                        model: Some(object(p.get("model"))),
+                        process: Some(Arc::new(object(p.get("process")))),
+                        model: Some(Arc::new(object(p.get("model")))),
                         parent_instance_id: valid(p.get("parent_instance_id")),
                         spawn_id: text(p.get("spawn_id")),
                         agent_revision: text(p.get("session_file")),
@@ -640,12 +651,12 @@ impl Projection {
                     },
                 );
                 let n = self.nodes.get_mut(&id).unwrap();
-                n.session_started = true;
+                set_core!(n, session_started, true);
                 if event.kind == AgentResumed {
-                    n.resume_count += 1;
+                    n.core_mut().resume_count += 1;
                 }
                 if n.status != "stopped" {
-                    n.status = "idle".into();
+                    n.status = "idle";
                 }
             }
             Heartbeat => {
@@ -655,19 +666,20 @@ impl Projection {
             TurnStarted => {
                 let n = self.nodes.get_mut(id.as_ref().unwrap()).unwrap();
                 if n.status != "stopped" {
-                    n.status = "running".into();
+                    n.status = "running";
                 }
                 n.turns += 1;
                 if p.get("model").is_some_and(truthy) {
-                    set_core!(n, model, Some(object(p.get("model"))));
+                    set_core!(n, model, Some(Arc::new(object(p.get("model")))));
                 }
             }
             TurnEnded => {
                 let n = self.nodes.get_mut(id.as_ref().unwrap()).unwrap();
                 n.turn_status = text(p.get("stop_reason"));
                 match p.get("stop_reason").and_then(Value::as_str) {
-                    Some(reason @ ("error" | "aborted")) => n.status = reason.into(),
-                    _ if n.status != "stopped" => n.status = "idle".into(),
+                    Some("error") => n.status = "error",
+                    Some("aborted") => n.status = "aborted",
+                    _ if n.status != "stopped" => n.status = "idle",
                     _ => {}
                 }
             }
@@ -676,8 +688,8 @@ impl Projection {
                 // replace the agent's own reason for having stopped.
                 let n = self.nodes.get_mut(id.as_ref().unwrap()).unwrap();
                 if n.status != "stopped" {
-                    n.status = "stopped".into();
-                    n.exit_reason = text(p.get("reason"));
+                    n.status = "stopped";
+                    set_core!(n, exit_reason, text(p.get("reason")));
                 }
             }
             InvocationUnknown => {
@@ -686,10 +698,11 @@ impl Projection {
                 let n = self.nodes.get_mut(id.as_ref().unwrap()).unwrap();
                 if n.status != "stopped" {
                     if n.previous_status.is_none() {
-                        n.previous_status = Some(n.status.clone());
+                        let previous = n.status;
+                        n.core_mut().previous_status = Some(previous);
                     }
-                    n.status = "unknown".into();
-                    n.exit_reason = text(p.get("reason"));
+                    n.status = "unknown";
+                    set_core!(n, exit_reason, text(p.get("reason")));
                 }
             }
             Label => {
@@ -712,7 +725,7 @@ impl Projection {
                 );
                 let n = self.nodes.get_mut(&child).unwrap();
                 if n.process.is_none() {
-                    n.core_mut().process = Some(object(p.get("process")));
+                    n.core_mut().process = Some(Arc::new(object(p.get("process"))));
                 }
                 if self.edges.contains_key(&edge_key("spawn", &sid)) {
                     self.edge("spawn", Some(sid), event, EdgeFields::default());
@@ -730,7 +743,7 @@ impl Projection {
                 if !n.session_started {
                     let failed = p.get("error").is_some_and(truthy)
                         || p.get("exit_code").is_none_or(|code| code.as_f64() != Some(0.0));
-                    n.status = if failed { "launch_failed" } else { "unknown" }.into();
+                    n.status = if failed { "launch_failed" } else { "unknown" };
                 }
                 if self.edges.contains_key(&edge_key("spawn", &sid)) {
                     let exit_code = p.get("exit_code").filter(|v| !v.is_null()).cloned();
@@ -760,8 +773,8 @@ impl Projection {
                     EdgeFields {
                         from: id,
                         to: text(p.get("target_instance_id")),
-                        status: Some(if event.kind == WaitStarted { "waiting" } else { "returned" }.into()),
-                        target_descriptor: Some(object(p.get("target"))),
+                        status: Some(if event.kind == WaitStarted { "waiting" } else { "returned" }),
+                        target_descriptor: Some(Arc::new(object(p.get("target")))),
                         ..EdgeFields::default()
                     },
                 );
@@ -781,7 +794,7 @@ impl Projection {
         }
     }
 
-    fn spawn_requested(&mut self, event: &Event, id: Option<String>, control: bool) {
+    fn spawn_requested(&mut self, event: &Event, id: Option<Text>, control: bool) {
         let p = &event.payload;
         let (Some(child_id), Some(spawn_id)) = (valid(p.get("child_instance_id")), text(p.get("spawn_id"))) else {
             return;
@@ -812,7 +825,7 @@ impl Projection {
         );
         let n = self.nodes.get_mut(&child).unwrap();
         if event.kind == Kind::SpawnRequested && !n.session_started && n.status == "unknown" {
-            n.status = "starting".into();
+            n.status = "starting";
         }
         if let Some(parent) = &parent_id {
             let tail = if event.kind == Kind::SpawnRole { "child" } else { "spawn" };
@@ -829,7 +842,7 @@ impl Projection {
                     runtime_type: text(p.get("runtime_type")),
                     spawner: text(p.get("spawner")),
                     tool_call_id: text(p.get("spawn_tool_call_id")),
-                    observed_by: control.then(|| "emacs-control".to_string()),
+                    observed_by: control.then(|| "emacs-control".into()),
                     ..EdgeFields::default()
                 },
             );
@@ -848,7 +861,7 @@ impl Projection {
                     EdgeFields {
                         from: Some(inferred),
                         to: Some(child_id.clone()),
-                        evidence: Some(format!("coordinator_{}", ref_kind.unwrap_or_default())),
+                        evidence: Some(format!("coordinator_{}", ref_kind.unwrap_or_default()).into()),
                         spawner: text(p.get("spawner")),
                         ..EdgeFields::default()
                     },
@@ -914,11 +927,11 @@ impl Projection {
                 to_kind: Some(to.kind),
                 subject,
                 message_type: text(p.get("message_type")),
-                status: Some(status.into()),
+                status: Some(status),
                 ..EdgeFields::default()
             },
         );
-        self.edges.get_mut(&key).unwrap().status = status.into();
+        self.edges.get_mut(&key).unwrap().status = status;
     }
 }
 
@@ -940,7 +953,7 @@ impl<'a> Graph<'a> {
                 None => true,
                 Some(parent) => *parent == n.id || !self.nodes.contains_key(parent),
             })
-            .map(|n| n.id.clone())
+            .map(|n| n.id.to_string())
             .collect();
         roots.sort();
         roots
