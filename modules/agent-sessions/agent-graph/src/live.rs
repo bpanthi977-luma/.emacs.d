@@ -85,6 +85,7 @@ fn run(root: PathBuf, shared: Handle, wake: impl Fn()) {
     let files = outbox.files();
     ingest(&mut outbox, &files);
     check(&mut probe);
+    release_freed_memory();
     shared.lock().unwrap().loaded = true;
     shared.lock().unwrap().revision += 1;
     wake();
@@ -124,5 +125,26 @@ fn run(root: PathBuf, shared: Handle, wake: impl Fn()) {
         if changed {
             wake();
         }
+    }
+}
+
+/// Hand the pages freed after the first load back to the system.  Parsing
+/// every outbox holds all events at once; once they are applied only the
+/// versions remain, but the allocator would otherwise keep the peak.
+fn release_freed_memory() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // A null zone means every zone; a goal of 0 means as much as possible.
+        malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> i32;
+        }
+        malloc_trim(0);
     }
 }
