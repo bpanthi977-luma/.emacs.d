@@ -176,6 +176,30 @@ mod tests {
     }
 
     #[test]
+    fn the_past_reads_an_agent_stale_only_if_nothing_later_shows_it_was_there() {
+        let start = "Tue Dec 15 20:54:34 2026";
+        let seconds = lstart_seconds(start).unwrap() as u64;
+        let mut p = Projection::new();
+        for (agent, pid) in [("gone", 1), ("later", 2), ("running", 3)] {
+            p.apply(&started(agent, "2026-01-01T00:00:00Z", pid, start));
+        }
+        let mut again = started("later", "2026-01-01T05:00:00Z", 2, start);
+        again.seq = 2;
+        p.apply(&again);
+        let live = reconcile(&p, millis("2026-01-01T06:00:00Z"), &mut Fake(HashMap::from([(3, seconds)])));
+
+        let early = p.at(3);
+        let overlay = past(early, p.now(), &live, millis("2026-01-01T00:01:00Z"));
+        assert!(overlay.is_empty(), "quiet for less than the live check allows");
+
+        let overlay = past(early, p.now(), &live, millis("2026-01-01T03:00:00Z"));
+        assert_eq!(overlay["gone"].status, "stale");
+        assert_eq!(overlay["gone"].previous_status.as_deref(), Some("idle"));
+        assert!(!overlay.contains_key("later"), "it showed a sign of life afterwards");
+        assert!(!overlay.contains_key("running"), "its process is still running now");
+    }
+
+    #[test]
     fn a_reused_pid_is_disconnected_and_a_matching_one_is_alive_however_quiet() {
         let start = "Tue Dec 15 20:54:34 2026";
         let seconds = lstart_seconds(start).unwrap() as u64;
