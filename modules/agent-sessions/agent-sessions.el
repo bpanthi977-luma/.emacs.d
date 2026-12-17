@@ -7709,6 +7709,45 @@ means is not recorded twice.  Return the number consumed."
       (bp/agent-sessions--refresh-if-visible))
     (length steered)))
 
+(defconst bp/agent-orchestration--poll-grace 2
+  "Seconds past a waiter's poll interval before it counts as gone.")
+
+(defvar bp/agent-orchestration--pollers (make-hash-table :test 'equal)
+  "Terminal id to the time until which an `emacs-agent' wait is polling it.")
+
+(defvar bp/agent-orchestration--poller-timers (make-hash-table :test 'equal)
+  "Terminal id to the timer that retries delivery once its waiter is gone.")
+
+(defun bp/agent-orchestration--note-poll (id interval found)
+  "Record that a wait in terminal ID polled, and will again in INTERVAL seconds.
+FOUND non-nil means the poll returned mail, which ends that wait."
+  (if found
+      (remhash id bp/agent-orchestration--pollers)
+    (puthash id (+ (float-time) interval bp/agent-orchestration--poll-grace)
+             bp/agent-orchestration--pollers)))
+
+(defun bp/agent-orchestration--retry-delivery (id)
+  "Deliver ID's mail that was held for a waiter which has stopped polling."
+  (remhash id bp/agent-orchestration--poller-timers)
+  (bp/agent-orchestration-deliver id))
+
+(defun bp/agent-orchestration--held-for-poller-p (id)
+  "Non-nil when an `emacs-agent' wait in terminal ID will read its mail.
+Pushing mail to an agent blocked in that wait would consume it where the
+wait cannot see it: the agent's queue runs it only after the wait times out.
+So the mail stays unread for the wait's next poll, and a retry is scheduled
+for the moment the wait would have polled again, in case it has ended."
+  (let ((until (gethash id bp/agent-orchestration--pollers)))
+    (cond
+     ((null until) nil)
+     ((<= until (float-time)) (remhash id bp/agent-orchestration--pollers) nil)
+     (t
+      (unless (gethash id bp/agent-orchestration--poller-timers)
+        (puthash id (run-at-time (- until (float-time)) nil
+                                 #'bp/agent-orchestration--retry-delivery id)
+                 bp/agent-orchestration--poller-timers))
+      t))))
+
 (defun bp/agent-orchestration-deliver (id &optional user-prompt-submitted)
   "Hand ID's pending mail to its agent when safe; return the delivery method.
 The result is `delivered' for a generic idle-terminal paste, `queued' for an
@@ -7716,8 +7755,10 @@ agent-specific queue, and nil when mail remains unread.  Called both on arrival
 and from the hook path.  USER-PROMPT-SUBMITTED means this call handles a
 `UserPromptSubmit' event, so Claude mail withheld behind a human draft can now
 be queued.  Terminal delivery consumes before its asynchronous keystrokes to
-stay idempotent; Codex consumes only after its CLI acknowledges ownership."
-  (when bp/agent-orchestration-push-when-idle
+stay idempotent; Codex consumes only after its CLI acknowledges ownership.
+Nothing is pushed while an `emacs-agent' wait polls ID: that wait reads it."
+  (when (and bp/agent-orchestration-push-when-idle
+             (not (bp/agent-orchestration--held-for-poller-p id)))
     (let* ((session (bp/agent-sessions--session-for-id id))
            (buf (and session (plist-get session :buffer)))
            (pending (and session (bp/agent-orchestration--pending id))))
@@ -8505,11 +8546,14 @@ are filed there."
                              (error-message-string err)))))
         (format "No live or resumable agent session for recipient %s" to))))))
 
-(defun bp/agent-orchestration-check (id consume &optional mailbox)
+(defun bp/agent-orchestration-check (id consume &optional mailbox poll-interval)
   "Return ID's unread mail, marking it read unless CONSUME is nil.
 With MAILBOX, return that mailbox's mail instead, which ID must hold the lock
 on.  This is also what `emacs-agent wait' polls: any mail ends a wait, so a
-wait is just a check repeated until one returns something."
+wait is just a check repeated until one returns something.  A wait passes
+POLL-INTERVAL, its seconds between checks as a string, so that mail arriving meanwhile is
+left for it rather than pushed into the agent's prompt; see
+`bp/agent-orchestration--held-for-poller-p'."
   (let ((session (bp/agent-sessions--session-for-id id)))
     (cond
      ((null session)
@@ -8519,6 +8563,10 @@ wait is just a check repeated until one returns something."
      (t
       (bp/agent-orchestration--hydrate id)
       (let ((pending (bp/agent-orchestration--pending id)))
+        (when (and consume (stringp poll-interval)
+                   (< 0 (string-to-number poll-interval)))
+          (bp/agent-orchestration--note-poll
+           id (string-to-number poll-interval) pending))
         (when consume
           (bp/agent-orchestration--consume pending 'graph-read id))
         (when pending (bp/agent-sessions--refresh-if-visible))

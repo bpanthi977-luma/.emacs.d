@@ -177,9 +177,13 @@ do_send() { # do_send TO TYPE SUBJECT BODY [FROM]
   report "$out" 'Sent*'
 }
 
-do_check() { # do_check CONSUME -> prints "messages: N" and the messages
+# A poll passes its INTERVAL: Emacs then leaves mail that arrives between two
+# polls for the next one, instead of pushing it into the agent's prompt, where
+# the agent would read it only after this wait had timed out.
+do_check() { # do_check CONSUME [INTERVAL] -> prints "messages: N" and the messages
   consume=t; [ -n "$1" ] || consume=nil
-  call "(bp/agent-orchestration-check \"$(esc "$EMACS_AGENT_SESSION_ID")\" $consume \"$(esc "$mailbox")\")"
+  interval_arg=""; [ -z "${2:-}" ] || interval_arg=" \"$(esc "$2")\""
+  call "(bp/agent-orchestration-check \"$(esc "$EMACS_AGENT_SESSION_ID")\" $consume \"$(esc "$mailbox")\"$interval_arg)"
 }
 
 count_of() { printf '%s' "$1" | sed -n '1s/^messages: \([0-9]*\)$/\1/p'; }
@@ -192,7 +196,7 @@ poll() { # poll TIMEOUT INTERVAL
   started=$(date +%s)
   unreachable=""
   while :; do
-    out=$(do_check consume 2>&1)
+    out=$(do_check consume "$2" 2>&1)
     n=$(count_of "$out")
     if [ -z "$n" ]; then
       case "$out" in
