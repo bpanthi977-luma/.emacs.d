@@ -10,7 +10,7 @@ use super::model::{self, DrawEdge, Filter, GROUP_STEP, Item, Model, Settings, bu
 use super::theme::Theme;
 use crate::event::{Text, parse_time};
 use crate::live::Handle;
-use crate::liveness::Overlay;
+use crate::liveness::{self, Overlay};
 use crate::project::Node;
 use crate::store::Stamp;
 use chrono::{Local, TimeZone};
@@ -187,13 +187,17 @@ impl App {
             return;
         }
         let shared = self.shared.lock().unwrap();
-        let empty = Overlay::new();
-        // Liveness is about now, so the past is shown without it.
-        let (overlay, upto) = match self.at {
-            Some(at) => (&empty, shared.store.count_until_ms(at)),
-            None => (&shared.overlay, shared.store.events.len()),
+        let past;
+        let (projection, overlay, upto) = match self.at {
+            // The past cannot be probed; it is read against what came after.
+            Some(at) => {
+                let upto = shared.store.count_until_ms(at);
+                let projection = shared.store.live.at(upto);
+                past = liveness::past(projection, shared.store.live.now(), &shared.overlay, at);
+                (projection, &past, upto)
+            }
+            None => (shared.store.live.now(), &shared.overlay, shared.store.events.len()),
         };
-        let projection = shared.store.live.at(upto);
         if self.settings.selected.as_ref().is_some_and(|id| !projection.nodes.contains_key(id)) {
             self.settings.selected = None;
         }

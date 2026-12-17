@@ -2,10 +2,11 @@
 //!
 //! Replay knows what agents said; only the process table knows whether one
 //! is still there.  The check is an overlay on the projection, never written
-//! into it, and only the live graph gets it: the past cannot be probed.
+//! into it.  The past cannot be probed, but it can be read against what
+//! came after it (`past`).
 
 use crate::event::{Text, millis, parse_time};
-use crate::project::Projection;
+use crate::project::{Graph, Node, Projection};
 use chrono::{Local, NaiveDateTime, TimeZone};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -93,24 +94,60 @@ pub fn reconcile(projection: &Projection, now: i64, probe: &mut dyn Probe) -> Ov
                     }
                 });
             }
-            let heartbeat = n
-                .heartbeat_at
-                .clone()
-                .or_else(|| {
-                    process
-                        .and_then(|p| p.get("observed_at"))
-                        .and_then(Value::as_str)
-                        .filter(|s| parse_time(s).is_some())
-                        .map(Text::from)
-                })
-                .unwrap_or_else(|| n.last_event_at.clone());
-            if now - millis(&heartbeat) > QUIET_MS && live.evidence.as_deref() != Some("pid_start_match") {
+            if now - millis(&last_sign(n)) > QUIET_MS && live.evidence.as_deref() != Some("pid_start_match") {
                 live.previous_status = Some(live.status.clone());
                 live.status = "stale".into();
             }
         }
         if live.status != n.status || live.evidence.is_some() {
             overlay.insert(n.id.to_string(), live);
+        }
+    }
+    overlay
+}
+
+/// When the agent last showed it was there: a heartbeat, the time its
+/// process was observed, or else its last event.
+fn last_sign(n: &Node) -> Text {
+    n.heartbeat_at
+        .clone()
+        .or_else(|| {
+            n.process
+                .as_ref()
+                .and_then(|p| p.get("observed_at"))
+                .and_then(Value::as_str)
+                .filter(|s| parse_time(s).is_some())
+                .map(Text::from)
+        })
+        .unwrap_or_else(|| n.last_event_at.clone())
+}
+
+/// The graph at a past moment, read against what came after it.
+///
+/// An agent that never recorded its end keeps its last status forever in
+/// replay.  At a past moment it was certainly there if it showed a sign of
+/// life later (in `latest`, the graph now), or if its process is still
+/// running now (`live`).  Otherwise, once quiet as long as the live check
+/// allows, it reads stale, as it would have then.
+pub fn past(graph: Graph, latest: Graph, live: &Overlay, at: i64) -> Overlay {
+    let mut overlay = Overlay::new();
+    for n in graph.nodes.values() {
+        if !["starting", "idle", "running", "error", "aborted"].contains(&n.status) {
+            continue;
+        }
+        let later = latest.nodes.get(n.id.as_str()).is_some_and(|l| {
+            millis(&l.last_event_at) > at || l.heartbeat_at.as_deref().is_some_and(|h| millis(h) > at)
+        });
+        let running_now = live.get(n.id.as_str()).and_then(|l| l.evidence.as_deref()) == Some("pid_start_match");
+        if !later && !running_now && at - millis(&last_sign(n)) > QUIET_MS {
+            overlay.insert(
+                n.id.to_string(),
+                Liveness {
+                    status: "stale".into(),
+                    previous_status: Some(n.status.to_string()),
+                    evidence: Some("no_later_sign_of_life".into()),
+                },
+            );
         }
     }
     overlay

@@ -59,7 +59,11 @@ fn render_text(store: &store::Store, at: Option<&str>) -> String {
                 eprintln!("agent-graph: invalid --at {at}");
                 std::process::exit(2)
             });
-            text::format(store.live.at(store.count_until(&at)), &Default::default(), Some(&at))
+            let now = chrono::Utc::now().timestamp_millis();
+            let live = liveness::reconcile(&store.live, now, &mut liveness::SystemProbe::new());
+            let graph = store.live.at(store.count_until(&at));
+            let overlay = liveness::past(graph, store.live.now(), &live, event::millis(&at));
+            text::format(graph, &overlay, Some(&at))
         }
         None => {
             let now = chrono::Utc::now().timestamp_millis();
