@@ -140,6 +140,7 @@ dependencies = [
  "eframe",
  "egui",
  "notify",
+ "serde",
  "serde_json",
  "sysinfo",
 ]
