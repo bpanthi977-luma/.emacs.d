@@ -1242,8 +1242,7 @@ SQLite table, and an agent records the same way whether or not a viewer is
 open. (An earlier Node collector copied events into `graph_events` in
 `agent-sessions.db` and served a browser page; those tables are left in
 place, unused.) Nodes and edges are a projection replayed from the events
-in `(occurred_at, agent, source_seq)` order, which is what makes history
-free: the past is the same replay stopped earlier.
+in `(occurred_at, agent, source_seq)` order.
 
 **Reading is incremental, because the outbox is large.** It holds every
 invocation ever recorded (10k files and 120k events by late 2026). The
@@ -1252,9 +1251,23 @@ that a file watcher names the files that changed and only their new bytes
 are read. A torn final line waits for the next write. A sequence number
 seen again with different content is kept as first written and reported
 as an ingest error, as are lines that fail validation; the window lists
-both under "problems". Events that arrive in order are applied to the live
-projection one at a time; only a late one rebuilds it. A full rescan every
-30 seconds covers missed watcher events.
+both under "problems". A full rescan every 30 seconds covers missed
+watcher events.
+
+**The replay keeps every version, so the past is a lookup.** Each node,
+edge, spawn, message and terminal or session owner keeps the value it had
+after each event that changed it (`versioned.rs`), numbered by that event.
+The graph at a moment is a binary search per entity (`Projection::at`), so
+scrubbing, stepping and playback never replay anything and need no thread
+of their own; a moment costs only the view build. After an event is
+applied only a stamp of it is kept (time, writer, sequence, kind, subject
+and where its line starts), not the event. An event that belongs before
+ones already applied (an outbox read late) rewinds the versions to its
+place, reads the later lines back from disk by their offsets, and applies
+them again. What rarely changes about an agent or relationship sits in a
+part its versions share, and text is shared (`Text`), so a version copies
+little more than a status, a time and some counts: 153k events keep about
+125 MB.
 
 **Liveness is an overlay, never history.** Every 2 seconds the viewer checks
 each running agent's recorded pid and process start time. A dead process,
@@ -1275,12 +1288,9 @@ toggling "All relationships" changes what is drawn, never where things are.
 Inactive siblings fold into groups (three or more under one parent), which
 open 25 at a time.
 
-**Replay runs off the window's thread.** Scrubbing the timeline, stepping
-and playback ask a history thread for a moment; it takes only the newest
-ask, moves forward by applying just the events in between, and replays from
-the start only to go back. The timeline's bars count the events that change
-what is drawn (a status, label, parent or relationship end), and stepping
-moves between those.
+**The timeline steps through what changes the drawing.** Its bars count
+the events that change what is drawn (a status, label, parent or
+relationship end), and stepping and playback move between those.
 
 **Emacs observes from its own journal, never from an agent's.** What only
 Emacs sees, such as an Orca launch, a terminal closing, mail moving or a
